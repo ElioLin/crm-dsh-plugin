@@ -445,3 +445,66 @@ test('公司标准场景强制只读并保留远端 revision / 附件 sha256', (
   assert.equal(result.card.presetAttachments[0].sha256, 'a'.repeat(64));
   assert.match(result.card.presetAttachments[0].downloadUrl, /^\/api\/dsh\//);
 });
+
+/* ── DSH-02：可见范围 ─────────────────────────────────────────── */
+
+test('可见范围：缺字段的 1.16.1 存档按「全员可见」读出来，不会整卡被判死', () => {
+  const legacy = coerceStoredScenario({ ...base, scenarioId: 'crm_legacy' });
+  assert.ok(legacy !== undefined, '老存档必须还能读出来');
+  assert.equal(legacy.scopeMode, 'ALL');
+  assert.deepEqual(legacy.businessUnitApis, []);
+  assert.deepEqual(legacy.allowedPlatformUserIds, []);
+});
+
+test('可见范围：非管理者看到的空白名单不会让公司标准卡读档失败', () => {
+  // RESTRICTED 只授权了个人、且服务端对非管理者隐藏白名单 → 两个列表都是空。
+  // 读档阶段不能拿「至少一项」去判死，否则这张卡会从用户的已安装列表里凭空消失。
+  const card = coerceStoredScenario({
+    ...base,
+    scenarioId: 'crm_only_users',
+    sourceType: 'COMPANY_STANDARD',
+    scopeMode: 'RESTRICTED',
+    businessUnitApis: [],
+    allowedPlatformUserIds: [],
+  });
+  assert.ok(card !== undefined);
+  assert.equal(card.scopeMode, 'RESTRICTED');
+
+  // 写服务端时（strictScope）才拦住「一个授权都没有」。
+  const strict = normalizeScenario(
+    { ...base, scenarioId: 'crm_only_users', scopeMode: 'RESTRICTED', businessUnitApis: [], allowedPlatformUserIds: [] },
+    { existing: [], skillNames: [], strictScope: true },
+  );
+  assert.equal(strict.ok, false);
+  assert.ok(strict.errors.some((item) => item.field === 'scope'));
+});
+
+test('可见范围：trim、去重、大小写原样保留，非法编码在写路径上报错', () => {
+  const result = normalizeScenario(
+    {
+      ...base,
+      scenarioId: 'crm_scope',
+      scopeMode: 'RESTRICTED',
+      businessUnitApis: ['  SALES_EAST  ', 'SALES_EAST', 'sales_east'],
+      allowedPlatformUserIds: [' P1001 ', 'P1001', ''],
+    },
+    { existing: [], skillNames: [], strictScope: true },
+  );
+  assert.equal(result.ok, true, JSON.stringify(result.errors));
+  // 大小写敏感：SALES_EAST 与 sales_east 是两个不同的授权值。
+  assert.deepEqual(result.card.businessUnitApis, ['SALES_EAST', 'sales_east']);
+  assert.deepEqual(result.card.allowedPlatformUserIds, ['P1001']);
+
+  const bad = normalizeScenario(
+    {
+      ...base,
+      scenarioId: 'crm_scope_bad',
+      scopeMode: 'RESTRICTED',
+      businessUnitApis: ['SALES EAST'],
+      allowedPlatformUserIds: [],
+    },
+    { existing: [], skillNames: [], strictScope: true },
+  );
+  assert.equal(bad.ok, false);
+  assert.ok(bad.errors.some((item) => /事业体编码格式不合法/.test(item.message)));
+});

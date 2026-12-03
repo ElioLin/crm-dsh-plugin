@@ -428,3 +428,127 @@ test('客户端版本号与 package.json 一致，显示名是「场景工作台
   assert.match(text, /label: \(\) => t\('场景工作台'\)/);
   assert.ok(!text.includes('CRM 智能工作台'), '旧名字应该已经全部换掉');
 });
+
+/* ── 1.17.0：标准场景可见范围（DSH-02） ───────────────────────── */
+
+test('可见范围文案：全员 / 事业体标签 / 白名单人数只给管理者', async () => {
+  const pure = await loadPure();
+  const units = [
+    { api: 'SALES_EAST', label: '华东销售事业体' },
+    { api: 'SALES_WEST', label: '华西销售事业体' },
+  ];
+  assert.equal(pure.scopeSummary(undefined), '全员可见');
+  assert.equal(pure.scopeSummary({ scopeMode: 'ALL' }), '全员可见');
+
+  const restricted = {
+    scopeMode: 'RESTRICTED',
+    businessUnitApis: ['SALES_EAST', 'SALES_WEST'],
+    allowedPlatformUserIds: [],
+  };
+  assert.equal(pure.scopeSummary(restricted, { units }), '事业体：华东销售事业体、华西销售事业体');
+  // 词表里没有的编码原样显示：事业体可能已停用/改名，不能显示成空白。
+  assert.equal(
+    pure.scopeSummary({ scopeMode: 'RESTRICTED', businessUnitApis: ['LEGACY_UNIT'] }),
+    '事业体：LEGACY_UNIT',
+  );
+  // 非管理者拿到的白名单恒为 []：不能显示成「指定用户 0 人」。
+  assert.ok(!pure.scopeSummary(restricted, { units, canManage: false }).includes('0'));
+  assert.equal(
+    pure.scopeSummary({ ...restricted, allowedPlatformUserIds: ['P1', 'P2'] }, { units, canManage: true }),
+    '事业体：华东销售事业体、华西销售事业体 · 指定用户 2 人',
+  );
+  assert.equal(
+    pure.scopeSummary({ scopeMode: 'RESTRICTED', allowedPlatformUserIds: ['P1'] }, { canManage: true }),
+    '指定用户 1 人',
+  );
+  assert.equal(pure.scopeSummary({ scopeMode: 'RESTRICTED' }), '指定范围');
+});
+
+test('可见范围校验：没动过就不校验，指定范围至少要有一项', async () => {
+  const pure = await loadPure();
+  // 没动过范围控件 → 不发 scope，也不该拦保存（老卡片里本来就没有这两个字段）。
+  assert.equal(pure.scopeValidationError({ scopeMode: 'RESTRICTED' }), '');
+  assert.equal(pure.scopeValidationError(undefined), '');
+  assert.equal(pure.scopeValidationError({ scopeTouched: true, scopeMode: 'ALL' }), '');
+  assert.match(
+    pure.scopeValidationError({
+      scopeTouched: true,
+      scopeMode: 'RESTRICTED',
+      businessUnitApis: [],
+      allowedPlatformUserIds: [],
+    }),
+    /至少要有一个事业体或一个用户/,
+  );
+  assert.equal(
+    pure.scopeValidationError({ scopeTouched: true, scopeMode: 'RESTRICTED', businessUnitApis: ['SALES_EAST'] }),
+    '',
+  );
+  assert.equal(
+    pure.scopeValidationError({ scopeTouched: true, scopeMode: 'RESTRICTED', allowedPlatformUserIds: ['P1'] }),
+    '',
+  );
+  assert.match(
+    pure.scopeValidationError({
+      scopeTouched: true,
+      scopeMode: 'RESTRICTED',
+      businessUnitApis: new Array(51).fill('UNIT').map((item, index) => `${item}${index}`),
+    }),
+    /50/,
+  );
+  assert.match(
+    pure.scopeValidationError({
+      scopeTouched: true,
+      scopeMode: 'RESTRICTED',
+      allowedPlatformUserIds: new Array(501).fill('P').map((item, index) => `${item}${index}`),
+    }),
+    /500/,
+  );
+});
+
+test('保存失败按错误码给可操作文案，服务端原文不丢', async () => {
+  const pure = await loadPure();
+  const invalid = pure.saveFailureMessage('MCP_CONTROL_PLANE_CONFIGURATION_INVALID', 'businessUnitApis: unknown');
+  assert.match(invalid, /事业体编码不存在/);
+  assert.match(invalid, /至少要有一个事业体或一个用户/);
+  assert.match(invalid, /50/);
+  assert.match(invalid, /businessUnitApis: unknown/, '服务端原文要保留，便于排障');
+  assert.match(pure.saveFailureMessage('MCP_CONTROL_PLANE_CONFLICT', 'x'), /版本冲突/);
+  assert.match(pure.saveFailureMessage('DSH_SCENARIO_PERMISSION_DENIED', 'x'), /没有管理公司标准场景的权限/);
+  // 不认识的码：原样透传，不吞掉信息。
+  assert.equal(pure.saveFailureMessage(undefined, '随手一句'), '随手一句');
+});
+
+test('人员检索失败：403 与「部署还没升级」都要指回手工输入这条路', async () => {
+  const pure = await loadPure();
+  assert.match(pure.platformSearchErrorMessage('DSH_SCENARIO_PERMISSION_DENIED', 403, ''), /只有标准场景管理员/);
+  // 203 测试环境真实现象：platform-users 还没部署，未知段回落成 404 DSH_SCENARIO_NOT_FOUND。
+  const notDeployed = pure.platformSearchErrorMessage('DSH_SCENARIO_NOT_FOUND', 404, 'HTTP 404');
+  assert.match(notDeployed, /还没有开放人员检索接口/);
+  assert.match(notDeployed, /直接输入编号授权/);
+  assert.equal(pure.platformSearchErrorMessage(undefined, 0, '网络抖动'), '网络抖动');
+});
+
+test('范围选择器读词表、允许手工填未建档编号、空词表给引导', async () => {
+  const text = await source();
+  // 词表与人员检索都走 Host 同源接口，插件不内置通讯录。
+  assert.match(text, /callHost\('registry\.businessUnits', \{\}\)/);
+  assert.match(text, /callHost\('registry\.platformUsers', \{ query: q \}\)/);
+  // 单选：全员可见 / 指定范围。
+  assert.match(text, /t\('全员可见'\)/);
+  assert.match(text, /t\('指定范围'\)/);
+  // 大小写原样提交：界面上明确说清，代码里不做归一化。
+  assert.match(text, /编码区分大小写/);
+  // 白名单不是硬校验：检索不到的编号照样能授权。
+  assert.match(text, /该编号尚未建档时仍可授权/);
+  // 空词表要有「去 MCP 后台建事业体」的引导，不能只给一个空下拉。
+  assert.match(text, /事业体管理/);
+  // 新建草稿默认全员可见，且 scopeTouched 初始为 false（没动过就不发 scope）。
+  assert.match(text, /scopeTouched: false/);
+
+  const api = await readFile(new URL('../lib/core/api.js', import.meta.url), 'utf8');
+  assert.match(api, /draft\.scopeTouched === true/, '「没动过范围」必须等价于「不发送 scope」');
+  const registry = await readFile(new URL('../lib/core/registry.js', import.meta.url), 'utf8');
+  // scope 只能出现在顶层：塞进 scenarioPayload 服务端不会当成可见范围。
+  assert.match(registry, /payload\.scope = scope/);
+  assert.ok(!registry.includes('scenarioPayload.scope'), 'scope 不能混进 scenarioPayload');
+});

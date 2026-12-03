@@ -112,6 +112,10 @@ export interface ScenarioCardConfig {
   readonlyForNormalUser?: boolean; // 标准场景对普通用户强制只读
   isStandardPublished?: boolean; // 是否为公司标准场景
   status?: 'PUBLISHED' | 'DRAFT' | 'ARCHIVED'; // 远端状态
+  scopeMode?: 'ALL' | 'RESTRICTED';   // 【1.17.0】可见范围：全员可见 / 指定范围（缺省按 ALL）
+  businessUnitApis?: string[];        // 【1.17.0】授权事业体编码（大小写敏感，≤50）
+  allowedPlatformUserIds?: string[];  // 【1.17.0】授权平台用户编号（≤500；非管理者读到恒为 []）
+  remoteUnavailable?: boolean;        // 【1.17.0】已安装但当前账号看不到它了：副本保留、不清激活
   version?: string;              // 语义化版本，用于比对标准库更新
   revision?: number;             // 服务端整型修订号，每次 PUT/附件增删自动 +1
   author?: string;               // 创建人：由 DSH 当前登录用户自动带出，界面只读
@@ -130,6 +134,30 @@ export interface ScenarioCardConfig {
 `author` 只用 DSH 自己的身份：显式配置 `defaultAuthor` → 宿主账号资料显示名 → 进程用户。**不会**使用 MCP 返回的 `auth.crmUsername`（那是 Salesforce 账号，和 DSH 里的操作人不是一回事）；公司标准场景的远端创建人仍保留在 `createdByCrmUser` / `createdByPlatformUid` 里，只在编辑抽屉里作为提示展示。界面上是只读字段，前端无法改写。
 
 `description`（场景介绍）是**选填**：它是卡片正文，也是注入块里「场景说明（管理员填写）」那一段、以及新会话「场景开场」卡片的正文；留空时这两处都不出现（不留空标题让模型猜）。`inputDraft`（输入框预填内容）是**必填且不允许只填空白**：它决定业务人员点进场景后输入框里到底有什么，是这条链路真正的产出。
+
+### 3.1 可见范围与同步三态（1.17.0 / DSH-02）
+
+MCP 控制平面自 DSH-02 起支持按**事业体**或**指定用户**控制标准场景的可见范围。插件的责任只有三件事：把范围写对、把范围显示对、把「看不到」和「被删除」分开处理。
+
+**范围写入**：`scope` 是 `POST`/`PUT` 的**顶层**字段（不是 `scenarioPayload` 的一部分——服务端顶层是 `zod.strict()`，多一个键就 400）。插件只在用户**真的动过**范围控件时才发它（draft 上的 `scopeTouched`）：
+
+| 用户动作 | 发送内容 | 效果 |
+| --- | --- | --- |
+| 没碰范围控件 | 整块省略 | 服务端保持原值；新建即 `ALL` |
+| 选「指定范围」并填了授权 | `{scopeMode:'RESTRICTED', businessUnitApis, allowedPlatformUserIds}` | 替换对应列表 |
+| 从「指定范围」改回「全员可见」 | `{scopeMode:'ALL'}` | 放宽，服务端同时清空两个列表 |
+
+「没碰就不发」是为了避免一次普通编辑（只改标题、只换附件）把别人设好的授权悄悄改掉。事业体编码与平台用户编号都**大小写敏感**（`SALES_EAST` ≠ `sales_east`），插件只做 trim 与去重，绝不折叠大小写；白名单**不校验编号是否存在**（支持「先授权、后建档」），所以人员选择器允许手工输入检索不到的编号。
+
+**同步三态**（`performSync`）：`GET /api/dsh/scenarios` 返回的 `scenarios` 与 `deletedScenarioIds` 都已按调用者可见性过滤，于是每个已安装场景有三种结果：
+
+| 远端结果 | 含义 | 插件行为 |
+| --- | --- | --- |
+| 在 `scenarios` 里 | 可见 | 按 `version`/`revision` 升级；`remoteUnavailable` 被摘掉（重新可见即恢复显示） |
+| 在 `deletedScenarioIds` 里 | 墓碑（真删除） | 卸载 + 清理资产 + 清激活 |
+| 两边都没有 | 不可见（被收回范围 / `ARCHIVED`） | 从「标准场景」目录隐藏，**保留本地副本与资产，不清激活**，卡片标「暂不可见」 |
+
+第三条是协议层的已知边界：服务端收回可见性时**不会**下发任何清理指令，也不会写墓碑，所以「被收回」与「被删除」在协议上不可区分。插件的选择是宁可留一份看不见的副本，也不要因为一次误配置丢掉用户手上的场景与附件。同步结果里的 `unavailable` 数组 / `unavailableCount` 就是这件事的计数，日志与诊断都看它。
 
 ---
 
@@ -320,7 +348,9 @@ pnpm add link:D:\GitProject\crm-dsh-plug
 | `diagnostics` | `{ sessionId?, host? }` | 插件诊断：版本、数据目录、存档版本、场景/激活计数、注入开关、当前会话激活栈、客户端上报的 slot 崩溃 |
 | `preview.injection` | `{ scenarioId, mode?: 'full'\|'reminder'\|'brief' }` | 管理员预览模型到底会看到什么；返回 `mode` 与 `characters`。未开 `injectSkillBodies` 时首次为 `names`、后续为 `brief` |
 | `scenario.attachment.save` | `{ fileName, mimeType?, dataBase64 }` | 上传场景预设附件到 `<dataDir>/attachments/`（不限制扩展名；中文/超长后缀不写进落盘名），返回 `{ attachment, url }` |
-| `registry.list` | `{ refresh? }` | 调用 `GET /api/dsh/scenarios?includeDeleted=true`，同步公司标准场景并静默升级/卸载本地已安装标准场景 |
+| `registry.list` | `{ refresh? }` | 调用 `GET /api/dsh/scenarios?includeDeleted=true`，同步公司标准场景并静默升级/卸载本地已安装标准场景；同时带回 `businessUnits`（事业体词表）与 `unavailableScenarioIds`（已安装但当前不可见的场景） |
+| `registry.businessUnits` | `{ refresh? }` | 【1.17.0】读 `GET /api/dsh/business-units`：可见范围选择器的事业体词表（5 分钟缓存；未认证返回空数组） |
+| `registry.platformUsers` | `{ query }` | 【1.17.0】读 `GET /api/dsh/platform-users?q=`：白名单选择器的人员检索，**仅管理者**（其他人 403 `DSH_SCENARIO_PERMISSION_DENIED`）；空关键词不发请求 |
 | `scenario.permission` | `{ refresh? }` | 调用 `GET /api/dsh/scenarios/permission`；前端只认 `auth.canManageStandardScenario` |
 | `scenario.sync` | `{}` | 立即执行一次标准场景同步 + 已安装版本核对 |
 | `scenario.install` | `{ scenarioId }` | 把标准场景（含预设附件）安装到「已安装的场景」；重复安装幂等，返回 `installed:false` |
@@ -531,6 +561,13 @@ pnpm add link:D:\GitProject\crm-dsh-plug
 | 抽屉里没有「设为插件标准场景」 | 当前账号没有标准场景管理权限（`auth.canManageStandardScenario !== true`），或权限请求失败 | 这是刻意的：无权限时整块不渲染，避免用户勾了之后白保存；让管理员补权限 |
 | 「创建人」显示的是本机/DSH 用户名 | 这是设计如此：创建人只取 DSH 身份 | 远端 Salesforce 账号只在编辑抽屉的提示里作为「远端记录创建人」出现，不参与创建人字段 |
 | 已安装标准场景版本没变化 | 远端 `version/revision` 未变，或同步请求失败 | 切到「标准场景」点「同步」；看 Host 日志 |
+| 某张标准场景从「标准场景」里消失了，但「已安装的场景」还在 | 服务器把这张场景的可见范围收回了（或改成了 `ARCHIVED`）：协议层不下发任何清理指令，插件按「不可见」处理 | 设计如此：本地副本、预设附件、当前会话的激活都保留，卡片标「暂不可见」。让管理员在 MCP 后台把它加回你的事业体或白名单，下一次同步会按 `revision` 自动恢复显示，不会产生重复卡 |
+| 场景彻底没了，附件也没了 | 出现在 `deletedScenarioIds`（真删除 / 墓碑） | 只有墓碑才触发卸载 + 资产清理 + 清激活；这是唯一会动本地数据的路径 |
+| 保存范围报「可见范围不合法」（`MCP_CONTROL_PLANE_CONFIGURATION_INVALID`） | 事业体编码不存在（含大小写不一致）、`RESTRICTED` 却一个授权都没有，或数量超过 50 / 500 | 按 toast 里的三条逐条核对；事业体必须先由管理员在后台「事业体管理」创建并启用。插件在提交前已拦一次，走到这一步说明是服务端复核失败 |
+| 保存报版本冲突（`MCP_CONTROL_PLANE_CONFLICT`） | 另一位管理员在你之前改过这张场景 | 先点「同步」拉到最新 `revision`，再改一次 |
+| 「指定用户」下拉搜不到人 | `GET /api/dsh/platform-users` 是对管理者开放的有界检索（最多 50 条、只返回启用档案），且当前部署可能还没升级到 `50f96e1` | 直接输入编号即可授权（未建档也合法）；或让 MCP 侧部署新版本 |
+| 卡片上「指定用户」人数不显示 | 你不是标准场景管理员：服务端对非管理者把 `allowedPlatformUserIds` 恒置为 `[]` | 设计如此（白名单是组织信息）。插件不会把它显示成「0 人」，避免把「看不到」误报成「没有」 |
+| 事业体改名后卡片显示旧名 | 词表有 5 分钟缓存 | 重开面板或点一次「同步」；授权仍按 API 编码匹配，改名不影响生效 |
 | 附件上传返回 `DSH_SCENARIO_INPUT_INVALID` | 请求体混入了 `version/revision/createdAt/updatedAt/presetAttachments` | 本插件所有写请求统一经 `toRemoteWritePayload` 剔除；若仍出现，检查是否有其他调用方绕过它 |
 | 上传附件报「不支持的附件类型」 | 扩展名不在 `.docx/.xlsx/.csv/.pdf/.md/.txt` 内 | 转成受支持的格式，或改用远端 URL |
 | 面板打不开 | 插件未装配（不在 `dsh.profile.bundles`） | 检查 profile 的 `package.json` 与重启日志 |
@@ -542,7 +579,7 @@ pnpm add link:D:\GitProject\crm-dsh-plug
 ## 8. 开发与验收
 
 ```powershell
-node --test          # 245 个用例：schema / 激活栈 / 存档 / 上下文块 / 客户端纯函数 / Skill 目录 / 登录身份 / 业务门面 / MCP 契约 / HTTP / 资产路由 / 创建场景工具 / 整装集成
+node --test          # 261 个用例：schema / 激活栈 / 存档 / 上下文块 / 客户端纯函数 / Skill 目录 / 登录身份 / 业务门面 / MCP 契约 / HTTP / 资产路由 / 创建场景工具 / 整装集成
 node scripts/check.mjs   # 交付前自检：清单字段、被引用文件、客户端加载方式、主题变量、locale、bundle patch
 ```
 
@@ -569,6 +606,7 @@ node scripts/check.mjs   # 交付前自检：清单字段、被引用文件、�
 - 预填拼装（1.9.0）：token 行在模板之前、任一侧为空都不留空行、`stripSkillTokens` 只吃「整行都是 `/kebab-case`」的行（正文里的 `/usr/bin`、`5/8` 不动）、`isKnownTemplate` 认得被宿主搬过来的旧草稿、只缺 token 前缀的草稿不重写；
 - 创建场景工具（1.16.0）：只产出 `LOCAL_CUSTOM`、伪造标准字段被剥离、`scenario_validate` 不落盘、未确认拒绝、token 一次性/10 分钟过期/绑定会话、附件确认前不写盘/确认后变化拒绝、保存失败回滚已复制附件、保留指令与缺失 Skill 被拦、`scenario_list` / `scenario_skills` 可查；
 - 标准场景同步：`toRemoteWritePayload` 的顶层只保留服务端契约字段（`icon` / `businessSystem` 放进 `scenarioPayload`），并断言「推上去再拉回来」业务系统不丢；
+- 可见范围（1.17.0 / DSH-02）：同步三态（可见升级 / 墓碑卸载 / 不可见保副本且不清激活，恢复后摘掉 `remoteUnavailable` 且不产生重复卡）、`scope` 只走顶层不混进 `scenarioPayload`、「没动过范围」等价于不发 `scope`、`RESTRICTED` 空授权在写路径被拦在读档路径不拦、事业体编码 trim + 去重但大小写原样、`crmUsername = null` 的只读账号可安装 `ALL` 场景且拿不到人员检索、老存档缺 `scopeMode` 按 `ALL` 读出来；
 - HTTP：403/405/415/400/500 全分支、业务 `ok:false` 结构化失败、堆栈不外泄、资产路由 404；
 - 整装：`apply()` 真的挂上 `/crm-workspace/api`、建卡→激活→注入闭环、指令注册与执行、重启后配置仍在。
 

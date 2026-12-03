@@ -106,15 +106,64 @@ function remoteScenario(overrides = {}) {
   };
 }
 
-function createFakeMcp({ auth = authNormal, scenarios = [], deletedScenarioIds = [], downloads = {} } = {}) {
+function createFakeMcp({
+  auth = authNormal,
+  scenarios = [],
+  deletedScenarioIds = [],
+  downloads = {},
+  businessUnits = [
+    { api: 'SALES_EAST', label: '华东销售事业体' },
+    { api: 'SALES_WEST', label: '华西销售事业体' },
+  ],
+  platformUsers = [
+    { platformUserId: '10086', userName: '张三', businessUnitApi: 'SALES_EAST', businessUnitLabel: '华东销售事业体' },
+    { platformUserId: 'P1001', userName: '李四', businessUnitApi: null, businessUnitLabel: null },
+  ],
+} = {}) {
   const state = {
     auth: { ...auth },
     scenarios: new Map(),
     deleted: [...deletedScenarioIds],
-    calls: { permission: 0, list: 0, create: [], update: [], delete: [], upload: [], deleteAttachment: [], download: [] },
+    businessUnits: [...businessUnits],
+    platformUsers: [...platformUsers],
+    calls: {
+      permission: 0,
+      list: 0,
+      businessUnits: 0,
+      platformUsers: [],
+      create: [],
+      update: [],
+      delete: [],
+      upload: [],
+      deleteAttachment: [],
+      download: [],
+    },
     downloads: new Map(Object.entries(downloads)),
   };
   for (const item of scenarios) state.scenarios.set(item.scenarioId, clone(item));
+
+  /**
+   * 服务端的 scope 语义（DSH-02）：整块省略保持原值；ALL 清空两个列表；
+   * RESTRICTED 只替换传了的那个列表。假服务端必须同款，否则「省略」与「清空」
+   * 在测试里看起来一样，等于没测。
+   */
+  function applyScope(target, scope) {
+    if (scope === undefined || scope === null) return target;
+    const mode = String(scope.scopeMode ?? 'ALL').toUpperCase();
+    if (mode === 'ALL') {
+      return { ...target, scopeMode: 'ALL', businessUnitApis: [], allowedPlatformUserIds: [] };
+    }
+    return {
+      ...target,
+      scopeMode: 'RESTRICTED',
+      businessUnitApis: Array.isArray(scope.businessUnitApis)
+        ? [...scope.businessUnitApis]
+        : (target.businessUnitApis ?? []),
+      allowedPlatformUserIds: Array.isArray(scope.allowedPlatformUserIds)
+        ? [...scope.allowedPlatformUserIds]
+        : (target.allowedPlatformUserIds ?? []),
+    };
+  }
 
   function bump(scenarioId, patch = {}) {
     const current = state.scenarios.get(scenarioId);
@@ -141,6 +190,39 @@ function createFakeMcp({ auth = authNormal, scenarios = [], deletedScenarioIds =
       state.calls.permission += 1;
       return { ok: true, auth: { ...state.auth } };
     },
+    /** `GET /api/dsh/business-units`：任何已认证调用者可读，未认证为空数组。 */
+    async listBusinessUnits() {
+      state.calls.businessUnits += 1;
+      return {
+        ok: true,
+        auth: { ...state.auth },
+        businessUnits: state.auth.authenticated === true ? clone(state.businessUnits) : [],
+      };
+    },
+    /** `GET /api/dsh/platform-users?q=`：仅管理者可读，空关键词返回空数组。 */
+    async listPlatformUsers({ query = '' } = {}) {
+      state.calls.platformUsers.push(query);
+      if (state.auth.canManageStandardScenario !== true) {
+        return {
+          ok: false,
+          status: 403,
+          code: 'DSH_SCENARIO_PERMISSION_DENIED',
+          message: 'This account is not permitted to manage DSH standard scenarios.',
+          platformUsers: [],
+        };
+      }
+      const keyword = String(query ?? '').trim().toLowerCase();
+      if (keyword === '') return { ok: true, auth: { ...state.auth }, platformUsers: [] };
+      return {
+        ok: true,
+        auth: { ...state.auth },
+        platformUsers: clone(
+          state.platformUsers.filter((row) =>
+            `${row.platformUserId} ${row.userName}`.toLowerCase().includes(keyword),
+          ),
+        ),
+      };
+    },
     async listScenarios() {
       state.calls.list += 1;
       return {
@@ -152,24 +234,31 @@ function createFakeMcp({ auth = authNormal, scenarios = [], deletedScenarioIds =
     },
     async createScenario(payload) {
       state.calls.create.push(clone(payload));
-      const scenario = {
-        ...clone(payload),
-        version: '1.0.0',
-        revision: 1,
-        status: payload.status ?? 'PUBLISHED',
-        createdByCrmUser: '张三',
-        updatedAt: new Date().toISOString(),
-        presetAttachments: [],
-      };
+      const { scope, ...rest } = clone(payload);
+      const scenario = applyScope(
+        {
+          ...rest,
+          version: '1.0.0',
+          revision: 1,
+          status: payload.status ?? 'PUBLISHED',
+          createdByCrmUser: '张三',
+          updatedAt: new Date().toISOString(),
+          presetAttachments: [],
+        },
+        scope,
+      );
       state.scenarios.set(scenario.scenarioId, scenario);
       return { ok: true, auth: { ...state.auth }, scenario: clone(scenario) };
     },
     async updateScenario(scenarioId, payload) {
       state.calls.update.push({ scenarioId, payload: clone(payload) });
-      const next = bump(scenarioId, clone(payload));
-      if (next === undefined) {
+      const { scope, ...rest } = clone(payload);
+      const bumped = bump(scenarioId, rest);
+      if (bumped === undefined) {
         return { ok: false, status: 404, message: 'not found' };
       }
+      const next = applyScope(bumped, scope);
+      if (next !== bumped) state.scenarios.set(scenarioId, next);
       return { ok: true, auth: { ...state.auth }, scenario: clone(next) };
     },
     async deleteScenario(scenarioId) {
@@ -1834,4 +1923,246 @@ test('autoUpdateCheck 关闭后普通检查被拦，手动 force 仍放行', asy
   const manual = await api.updateCheck({ force: true });
   assert.equal(manual.ok, true);
   assert.equal(calls.length, 1);
+});
+
+/* ── DSH-02：可见范围 / 同步三态 / 词表 ───────────────────────── */
+
+test('DSH-02：auth 保留事业体字段，老服务端缺字段时归一为 null', async () => {
+  const registry = createFakeMcp({
+    auth: { ...authManager, businessUnitApi: 'SALES_EAST', businessUnitLabel: '华东销售事业体' },
+  });
+  const { api } = await makeApi({ registry });
+
+  const permission = await api.getPermission({ refresh: true });
+  assert.equal(permission.auth.businessUnitApi, 'SALES_EAST');
+  assert.equal(permission.auth.businessUnitLabel, '华东销售事业体');
+  assert.equal((await api.bootstrap({})).auth.businessUnitApi, 'SALES_EAST');
+
+  // 1.16.1 的服务端不认识这两个字段：不能变成 undefined 混进界面。
+  registry.state.auth = { ...authNormal };
+  const again = await api.getPermission({ refresh: true });
+  assert.equal(again.auth.businessUnitApi, null);
+  assert.equal(again.auth.businessUnitLabel, null);
+});
+
+test('DSH-02 同步三态：不可见只隐藏不卸载，墓碑才清理', async () => {
+  const registry = createFakeMcp({
+    auth: authNormal,
+    scenarios: [remoteScenario()],
+    downloads: { att_std_template: Buffer.from('DOCX-BYTES') },
+  });
+  const { api, store, assets } = await makeApi({ registry });
+
+  await api.installCompanyScenario({ scenarioId: 'crm_std_visit' });
+  const installed = store.findScenario('crm_std_visit');
+  const cachedPath = installed.presetAttachments[0].localPathOrUrl;
+  assert.equal(assets.exists(cachedPath), true);
+  await api.activateScenario({ sessionId: 's-1', scenarioId: 'crm_std_visit' });
+  assert.ok(store.activation('s-1') !== undefined);
+
+  // ① 收回可见性：服务端不下发任何清理指令 —— 从 scenarios 消失，也不进墓碑。
+  registry.state.scenarios.delete('crm_std_visit');
+  const hidden = await api.syncCompanyScenarios();
+  assert.equal(hidden.ok, true, JSON.stringify(hidden));
+  assert.equal(hidden.uninstalled.length, 0, '「看不到」不能当成「已删除」');
+  assert.equal(hidden.unavailable.length, 1);
+  assert.equal(hidden.unavailableCount, 1);
+  assert.equal(hidden.scenarios.length, 0);
+
+  const kept = store.findScenario('crm_std_visit');
+  assert.ok(kept !== undefined, '不可见不等于删除：本地副本必须保留');
+  assert.equal(kept.remoteUnavailable, true);
+  assert.deepEqual(kept.presetAttachments, installed.presetAttachments);
+  assert.equal(assets.exists(cachedPath), true, '资产不能清');
+  assert.ok(store.activation('s-1') !== undefined, '激活不能清');
+
+  // ② 重新可见：服务端返回同一行、revision 连续 → 自动恢复，不产生重复卡。
+  registry.state.scenarios.set('crm_std_visit', remoteScenario());
+  const back = await api.syncCompanyScenarios();
+  assert.equal(back.unavailable.length, 0);
+  const restored = store.scenarios().filter((card) => card.scenarioId === 'crm_std_visit');
+  assert.equal(restored.length, 1, '恢复显示不能产生重复卡');
+  assert.equal(restored[0].remoteUnavailable, undefined);
+  assert.equal(back.scenarios.length, 1);
+
+  // ③ 真删除：墓碑出现 → 卸载 + 清理资产 + 清激活。
+  registry.state.scenarios.delete('crm_std_visit');
+  registry.state.deleted.push('crm_std_visit');
+  const removed = await api.syncCompanyScenarios();
+  assert.equal(removed.uninstalled.length, 1);
+  assert.equal(store.findScenario('crm_std_visit'), undefined);
+  assert.equal(assets.exists(cachedPath), false);
+  assert.equal(store.activation('s-1'), undefined);
+});
+
+test('DSH-02 写请求：scope 走顶层、不塞 scenarioPayload，没动过就整块省略', async () => {
+  const registry = createFakeMcp({ auth: authManager });
+  const { api, store } = await makeApi({ registry });
+
+  // ① 新建「指定范围」：scope 必须在顶层。
+  const created = await api.saveScenario({
+    draft: {
+      ...baseDraft,
+      isStandardPublished: true,
+      scopeTouched: true,
+      scopeMode: 'RESTRICTED',
+      businessUnitApis: ['SALES_EAST'],
+      // 未建档的编号合法；重复项要去掉；大小写原样提交。
+      allowedPlatformUserIds: ['P_NOT_YET_REGISTERED', 'P1001', 'P1001', '  '],
+    },
+  });
+  assert.equal(created.ok, true, JSON.stringify(created));
+  const sent = registry.state.calls.create[0];
+  assert.deepEqual(sent.scope, {
+    scopeMode: 'RESTRICTED',
+    businessUnitApis: ['SALES_EAST'],
+    allowedPlatformUserIds: ['P_NOT_YET_REGISTERED', 'P1001'],
+  });
+  assert.equal(sent.scenarioPayload.scope, undefined, 'scope 不能混进 scenarioPayload');
+
+  const card = store.findScenario(created.card.scenarioId);
+  assert.equal(card.scopeMode, 'RESTRICTED');
+  assert.deepEqual(card.businessUnitApis, ['SALES_EAST']);
+  assert.deepEqual(card.allowedPlatformUserIds, ['P_NOT_YET_REGISTERED', 'P1001']);
+
+  // ② 用户没动过范围控件：整块省略 = 服务端保持原值（新建即 ALL）。
+  await api.saveScenario({
+    draft: { ...baseDraft, scenarioId: 'plain_one', title: '普通场景', slashCommand: '/plain', isStandardPublished: true },
+  });
+  const plain = registry.state.calls.create[1];
+  assert.equal('scope' in plain, false, '没选范围时不应发送 scope');
+  assert.equal(store.findScenario('plain_one').scopeMode, 'ALL');
+
+  // ②b 但新建时表单显示「指定范围」就必须照发：新建没有「原值」可保，
+  //     否则「从受限标准场景复制来的本地副本再发布」会看到 A 存成 B。
+  await api.saveScenario({
+    draft: {
+      ...baseDraft,
+      scenarioId: 'restricted_new',
+      title: '指定范围新场景',
+      slashCommand: '/rn',
+      isStandardPublished: true,
+      scopeMode: 'RESTRICTED',
+      businessUnitApis: ['SALES_WEST'],
+    },
+  });
+  assert.deepEqual(registry.state.calls.create[2].scope, {
+    scopeMode: 'RESTRICTED',
+    businessUnitApis: ['SALES_WEST'],
+    allowedPlatformUserIds: [],
+  });
+
+  // ③ 放宽为全员：只发 scopeMode，服务端顺手清空两个列表。
+  const relaxed = await api.saveScenario({
+    draft: { ...card, scopeTouched: true, scopeMode: 'ALL', businessUnitApis: [], allowedPlatformUserIds: [] },
+    previousId: card.scenarioId,
+  });
+  assert.equal(relaxed.ok, true, JSON.stringify(relaxed));
+  const updated = registry.state.calls.update.at(-1);
+  assert.deepEqual(updated.payload.scope, { scopeMode: 'ALL' });
+  assert.equal(store.findScenario(card.scenarioId).scopeMode, 'ALL');
+  assert.deepEqual(store.findScenario(card.scenarioId).businessUnitApis, []);
+
+  // ④ 指定范围却一个授权都没有：本地先拦，不发请求。
+  const before = registry.state.calls.create.length;
+  const empty = await api.saveScenario({
+    draft: {
+      ...baseDraft,
+      scenarioId: 'bad_scope',
+      title: '空范围',
+      slashCommand: '/bad',
+      isStandardPublished: true,
+      scopeTouched: true,
+      scopeMode: 'RESTRICTED',
+      businessUnitApis: [],
+      allowedPlatformUserIds: [],
+    },
+  });
+  assert.equal(empty.ok, false);
+  assert.ok(empty.errors.some((item) => item.field === 'scope'));
+  assert.equal(registry.state.calls.create.length, before, '本地校验失败时不能发请求');
+});
+
+test('DSH-02：老服务端缺 scope 字段时按「全员可见」兜底', () => {
+  const legacy = fromRemoteScenario(remoteScenario(), DEFAULT_MCP_API_BASE_URL, {});
+  assert.equal(legacy.scopeMode, 'ALL');
+  assert.deepEqual(legacy.businessUnitApis, []);
+  assert.deepEqual(legacy.allowedPlatformUserIds, []);
+
+  // 非管理者拿到的白名单恒为 []：不能解释成「没有白名单」而去清空它。
+  const restricted = fromRemoteScenario(
+    remoteScenario({ scopeMode: 'RESTRICTED', businessUnitApis: ['SALES_EAST'], allowedPlatformUserIds: [] }),
+    DEFAULT_MCP_API_BASE_URL,
+    {},
+  );
+  assert.equal(restricted.scopeMode, 'RESTRICTED');
+  assert.deepEqual(restricted.businessUnitApis, ['SALES_EAST']);
+  assert.deepEqual(restricted.allowedPlatformUserIds, []);
+});
+
+test('DSH-02：scope 只允许出现在写请求的顶层（toRemoteWritePayload）', () => {
+  const payload = toRemoteWritePayload(
+    {
+      scenarioId: 'account_review',
+      title: '客户年度回顾',
+      businessSystem: 'CRM',
+      inputDraft: '请回顾 {{accountName}} 的年度情况',
+      scopeMode: 'RESTRICTED',
+      businessUnitApis: ['SALES_EAST'],
+      allowedPlatformUserIds: [],
+    },
+    false,
+    { scope: { scopeMode: 'RESTRICTED', businessUnitApis: ['SALES_EAST'], allowedPlatformUserIds: ['P1001'] } },
+  );
+  assert.deepEqual(payload.scope, {
+    scopeMode: 'RESTRICTED',
+    businessUnitApis: ['SALES_EAST'],
+    allowedPlatformUserIds: ['P1001'],
+  });
+  assert.equal(payload.scenarioPayload.scope, undefined);
+
+  // 不传 options.scope = 保持原值；传 ALL 只发 mode 一个键。
+  const omitted = toRemoteWritePayload({ scenarioId: 'a', title: 't', inputDraft: 'x' }, false);
+  assert.equal('scope' in omitted, false);
+  assert.deepEqual(toRemoteWritePayload({ scenarioId: 'a', title: 't', inputDraft: 'x' }, true, { scope: { scopeMode: 'ALL' } }).scope, {
+    scopeMode: 'ALL',
+  });
+});
+
+test('DSH-02：事业体词表与平台用户检索', async () => {
+  const registry = createFakeMcp({ auth: authManager });
+  const { api } = await makeApi({ registry });
+
+  const units = await api.listBusinessUnits({ refresh: true });
+  assert.equal(units.ok, true);
+  assert.deepEqual(units.businessUnits.map((item) => item.api), ['SALES_EAST', 'SALES_WEST']);
+  // 5 分钟缓存：第二次不该再打 MCP。
+  const cached = await api.listBusinessUnits({});
+  assert.equal(cached.cached, true);
+  assert.equal(registry.state.calls.businessUnits, 1);
+
+  const users = await api.searchPlatformUsers({ query: '张' });
+  assert.equal(users.ok, true);
+  assert.deepEqual(users.platformUsers.map((item) => item.platformUserId), ['10086']);
+
+  // 空关键词是有界检索：不发请求，返回空数组。
+  const blank = await api.searchPlatformUsers({ query: '   ' });
+  assert.deepEqual(blank.platformUsers, []);
+  assert.equal(registry.state.calls.platformUsers.length, 1);
+});
+
+test('DSH-02：公司页签带回事业体词表与「不可见」清单', async () => {
+  const registry = createFakeMcp({ auth: authNormal, scenarios: [remoteScenario()] });
+  const { api } = await makeApi({ registry });
+  await api.installCompanyScenario({ scenarioId: 'crm_std_visit' });
+
+  const list = await api.listCompanyScenarios({});
+  assert.deepEqual(list.businessUnits.map((item) => item.api), ['SALES_EAST', 'SALES_WEST']);
+  assert.deepEqual(list.unavailableScenarioIds, []);
+
+  registry.state.scenarios.delete('crm_std_visit');
+  const hidden = await api.listCompanyScenarios({ refresh: true });
+  assert.deepEqual(hidden.unavailableScenarioIds, ['crm_std_visit']);
+  // 不可见的场景仍在本地已安装列表里（installedOrigins 用本地存档算）。
+  assert.ok(hidden.installedOrigins.includes('crm_std_visit'));
 });

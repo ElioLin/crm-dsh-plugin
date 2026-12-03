@@ -1,5 +1,36 @@
 # 变更记录
 
+## 1.17.0
+
+适配 MCP 管理后台 **DSH-02**：标准场景可以按事业体 / 指定用户控制可见范围，平台新增不依赖 Salesforce 账号的用户名册。插件侧只做适配，不改 MCP 调用链与 Token 传递方式。
+
+### 修复（重要）
+
+- **同步算法改三态。** 此前 `remote === undefined` 会被当成删除：清资产、从存档移除、清激活。DSH-02 之后「不在列表里」主要意味着**不再命中可见范围**，这套逻辑会因一次误配置毁掉用户本地数据。现在只有出现在 `deletedScenarioIds` 里（墓碑）才卸载；两边都没有时把卡片标记为 `remoteUnavailable` 并从「标准场景」目录隐藏，**保留本地副本、预设附件与激活记录**。场景重新可见时按 `revision` 自动恢复显示，不会产生重复卡。
+- `GET /api/dsh/scenarios` 的 `deletedScenarioIds` 现在也按可见性过滤，「墓碑变少」不再是删除信号。
+
+### 新增
+
+- 「设为插件标准场景」配置区增加**可见范围**：`全员可见` / `指定范围`；指定范围时可选事业体（读 `GET /api/dsh/business-units`，显示 label、提交 API 编码）并指定平台用户编号（按 `GET /api/dsh/platform-users?q=` 检索，显示姓名、提交编号）。
+- 人员选择器**允许手工输入检索不到的编号**并提示「该编号尚未建档，仍可授权」——白名单本来就不校验存在性（支持先授权、后建档）。事业体 / 用户编号都按大小写原样提交，只做 trim 与去重。
+- 可见范围上限在本地先校验（事业体 ≤50、用户 ≤500、`RESTRICTED` 至少一项），并把服务端错误码翻成可操作文案：`400 MCP_CONTROL_PLANE_CONFIGURATION_INVALID`（事业体不存在 / 空授权 / 超上限）、`409 MCP_CONTROL_PLANE_CONFLICT`（版本冲突，先同步再改）。
+- 公司标准场景卡显示可见范围（`全员可见` 或事业体标签）。**白名单人数只对管理者显示**：非管理者拿到的 `allowedPlatformUserIds` 恒为 `[]`，显示「0 人」会把「看不到」误报成「没有」。
+- 新增 Host 接口 `registry.businessUnits` / `registry.platformUsers`；`registry.list` 额外带回 `businessUnits` 与 `unavailableScenarioIds`。
+
+### 数据与契约
+
+- 写请求的 `scope` 放在**顶层**（不是 `scenarioPayload`：服务端顶层是 `zod.strict()`，多一个键就 400）。**用户没动过范围控件时整块省略**，语义是「保持原值」（新建即 `ALL`）；改成 `{scopeMode:'ALL'}` 表示放宽并清空两个列表。
+- `auth` 保留 `businessUnitApi` / `businessUnitLabel`（缺字段归一为 `null`），用于解释「为什么我看不到某场景」；插件不自己算可见性，列表接口已经过滤过。
+- 认定「认证 ≠ 写授权」：`crmUsername = null` 的平台用户是合法只读调用者，可以安装 `ALL` 场景，`canManageStandardScenario` 仍只看身份路由。
+- 场景卡新增 `scopeMode` / `businessUnitApis` / `allowedPlatformUserIds` / `remoteUnavailable`。老存档缺这些字段时按 `ALL` + 空列表补齐，不会整卡校验失败。
+- 附件下载失败（403/404）时**保留已有的本地副本**：卡片继续指向本地文件，只把失败记进 `failed`，不会因为一次权限抖动把用户手上的模板摘掉。
+
+### 验证
+
+- `node --test`：261 个用例全绿（新增 16 个，覆盖同步三态、`scope` 透传与省略、老存档兼容、只读账号安装、词表与人员检索、范围文案与校验、检索失败文案）。
+- `node scripts/check.mjs` 通过。
+- 与 MCP 契约的一处文档差异：`DSH_STANDARD_SCENARIOS_API.md` §5.7 写「上限超限返回 `409`」，但控制面 `normalizeScopeList` 实际抛 `MCP_CONTROL_PLANE_CONFIGURATION_INVALID`（400）。插件按 400 处理（以代码为准），未改 MCP 仓库。
+
 ## 1.16.1
 
 修复 `scenario_validate` 的工具输出没有携带 `confirmationToken`，导致模型无法继续调用 `scenario_create` 的问题。
