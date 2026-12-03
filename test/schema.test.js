@@ -256,13 +256,20 @@ test('场景预设附件被规范化：角色固定、MIME 兜底、顺序保留
   assert.equal(result.card.version, '1.0.0');
 });
 
-test('场景预设附件拒绝不支持的类型、越界路径、重复标识与超量', () => {
-  const unsupported = normalizeScenario(
-    { ...base, presetAttachments: [{ ...attachment, fileName: 'setup.exe' }] },
+test('场景预设附件接受任意文件类型，但仍拒绝越界路径、重复标识与超量', () => {
+  const arbitrary = normalizeScenario(
+    {
+      ...base,
+      presetAttachments: [
+        { ...attachment, attachmentId: 'att_deck', fileName: '季度汇报.pptx', mimeType: undefined, localPathOrUrl: 'att_deck.pptx' },
+        { ...attachment, attachmentId: 'att_readme', fileName: 'README', localPathOrUrl: 'att_readme' },
+      ],
+    },
     { existing: [], skillNames: [] },
   );
-  assert.equal(unsupported.ok, false);
-  assert.match(unsupported.errors.map((item) => item.message).join('|'), /类型不受支持/);
+  assert.equal(arbitrary.ok, true, JSON.stringify(arbitrary.errors));
+  assert.equal(arbitrary.card.presetAttachments.length, 2);
+  assert.equal(arbitrary.card.presetAttachments[0].mimeType, 'application/octet-stream');
 
   const traversal = normalizeScenario(
     { ...base, presetAttachments: [{ ...attachment, localPathOrUrl: '../../etc/passwd.docx' }] },
@@ -286,6 +293,40 @@ test('场景预设附件拒绝不支持的类型、越界路径、重复标识�
   const overflow = normalizeScenario({ ...base, presetAttachments: many }, { existing: [], skillNames: [] });
   assert.equal(overflow.ok, false);
   assert.match(overflow.errors.map((item) => item.message).join('|'), /最多 20 个预设附件/);
+});
+
+test('只带 url 的附件视图能还原存储路径，避免编辑后保存误报「缺少存储路径」', () => {
+  const fromView = normalizeScenario(
+    {
+      ...base,
+      presetAttachments: [
+        {
+          attachmentId: 'att_deck',
+          fileName: '月度工作报告模板.pptx',
+          fileSize: 10,
+          url: '/crm-workspace/asset/att_deck.pptx',
+        },
+        {
+          attachmentId: 'att_remote',
+          fileName: '远端模板.docx',
+          url: 'https://crm.example.test/api/dsh/scenarios/crm_x/attachments/att_remote',
+        },
+      ],
+    },
+    { existing: [], skillNames: [] },
+  );
+  assert.equal(fromView.ok, true, JSON.stringify(fromView.errors));
+  assert.deepEqual(
+    fromView.card.presetAttachments.map((item) => item.localPathOrUrl),
+    ['att_deck.pptx', 'https://crm.example.test/api/dsh/scenarios/crm_x/attachments/att_remote'],
+  );
+
+  const noPath = normalizeScenario(
+    { ...base, presetAttachments: [{ attachmentId: 'att_broken', fileName: '没有路径.docx', url: '' }] },
+    { existing: [], skillNames: [] },
+  );
+  assert.equal(noPath.ok, false);
+  assert.match(noPath.errors.map((item) => item.message).join('|'), /缺少合法的存储路径/);
 });
 
 test('输入框预填与发布元数据被规范化', () => {
@@ -336,7 +377,7 @@ test('coerceStoredScenario 宽松修复存档里的发布元数据与坏附件',
   const card = coerceStoredScenario({
     ...base,
     version: 'v2',
-    presetAttachments: [{ fileName: 'setup.exe', localPathOrUrl: 'setup.exe' }],
+    presetAttachments: [{ fileName: 'setup.exe', localPathOrUrl: '../setup.exe' }],
   });
   assert.ok(card);
   assert.equal(card.version, '1.0.0');

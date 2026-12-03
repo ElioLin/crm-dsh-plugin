@@ -55,7 +55,7 @@
 │ Host 插件 (@runner-corp/dsh-scenario-workspace)                           │
 │  lib/web.js    路由 + 方法白名单 + 回环/同源校验 + 40 MiB 限制            │
 │  lib/core/api.js   业务门面（存档 × Skill 仓库 × 附件资产 × MCP 标准场景）│
-│  lib/core/assets.js  场景预设附件资产目录（类型校验、sha256、防目录穿越）  │
+│  lib/core/assets.js  场景预设附件资产目录（文件名/路径校验、sha256、防穿越） │
 │  lib/core/registry.js MCP 控制平面客户端（8 个 /api/dsh 接口 + 双向映射）  │
 │  lib/core/skilldir.js Skill 目录兜底（解析 <dir>/<skill>/SKILL.md）      │
 │  lib/core/state.js 原子落盘存档 <profile>/crm-workspace/state.json       │
@@ -125,7 +125,7 @@ export interface ScenarioCardConfig {
 
 `prePinnedContext` 只剩「允许附件」一个可配置项。目标对象 API 名、默认动作、表单入口**不再由管理员配置**：不同单据、不同入口本来就该由模型结合用户当次的描述与可用工具现场判断，预先钉死一个默认值只会误导执行。这三个字段仍有默认值并被写进 MCP 写请求（服务端 zod 要求），但界面不再展示、注入块也不再引用。
 
-`presetAttachments` 只接受 `.docx/.xlsx/.csv/.pdf/.md/.txt`，单个文件上限 10 MiB、每张卡片最多 20 个（与服务端限制一致）；`role` 一律被规范化为 `SCENARIO_PRESET`，`localPathOrUrl` 不允许 `..` 之类的越界路径。抽屉里支持一次多选、逐个上传（单个失败不影响其余）、逐个移除，并实时显示「已上传 N / 20」。
+`presetAttachments` 的**本地校验不再限制扩展名**：任意文件（PPT、Word、Excel、PDF、压缩包、图片等）都可以作为预设附件，单个文件上限 10 MiB、每张卡片最多 20 个；`role` 一律被规范化为 `SCENARIO_PRESET`，`localPathOrUrl` 不允许 `..` 之类的越界路径。落盘名只用 `attachmentId + ASCII 后缀`，中文或超长后缀会被省略（文件字节不变）。抽屉里支持一次多选、逐个上传（单个失败不影响其余）、逐个移除，并实时显示「已上传 N / 20」。
 
 `author` 只用 DSH 自己的身份：显式配置 `defaultAuthor` → 宿主账号资料显示名 → 进程用户。**不会**使用 MCP 返回的 `auth.crmUsername`（那是 Salesforce 账号，和 DSH 里的操作人不是一回事）；公司标准场景的远端创建人仍保留在 `createdByCrmUser` / `createdByPlatformUid` 里，只在编辑抽屉里作为提示展示。界面上是只读字段，前端无法改写。
 
@@ -319,7 +319,7 @@ pnpm add link:D:\GitProject\crm-dsh-plug
 | `workspace.ensure` | `{ system }` | 按业务系统找到/创建对应工作区，返回 `{ workspace: { workspaceId, path, title }, created, key }`；标题或目录命中即复用 |
 | `diagnostics` | `{ sessionId?, host? }` | 插件诊断：版本、数据目录、存档版本、场景/激活计数、注入开关、当前会话激活栈、客户端上报的 slot 崩溃 |
 | `preview.injection` | `{ scenarioId, mode?: 'full'\|'reminder'\|'brief' }` | 管理员预览模型到底会看到什么；返回 `mode` 与 `characters`。未开 `injectSkillBodies` 时首次为 `names`、后续为 `brief` |
-| `scenario.attachment.save` | `{ fileName, mimeType?, dataBase64 }` | 上传场景预设附件到 `<dataDir>/attachments/`，返回 `{ attachment, url }` |
+| `scenario.attachment.save` | `{ fileName, mimeType?, dataBase64 }` | 上传场景预设附件到 `<dataDir>/attachments/`（不限制扩展名；中文/超长后缀不写进落盘名），返回 `{ attachment, url }` |
 | `registry.list` | `{ refresh? }` | 调用 `GET /api/dsh/scenarios?includeDeleted=true`，同步公司标准场景并静默升级/卸载本地已安装标准场景 |
 | `scenario.permission` | `{ refresh? }` | 调用 `GET /api/dsh/scenarios/permission`；前端只认 `auth.canManageStandardScenario` |
 | `scenario.sync` | `{}` | 立即执行一次标准场景同步 + 已安装版本核对 |
@@ -338,6 +338,31 @@ pnpm add link:D:\GitProject\crm-dsh-plug
 - 请求体上限 40 MiB（预设附件以 base64 内联上传）；方法名走 `Map` 白名单，参数不参与任何字符串拼接；
 - 响应 `cache-control: no-store` + `x-content-type-options: nosniff`；
 - 异常统一 500 且不回传堆栈。
+
+### 5.1 模型工具：创建场景（1.16.0）
+
+面板之外，插件还向模型注册 5 个 Host 工具，供 `create-scenario` Skill 把会话或口述编译成场景卡：
+
+> 1.16.1 修复：`scenario_validate` 的渲染文本现在包含一次性确认令牌；此前模型拿不到 token，无法继续调用 `scenario_create`。
+
+| 工具 | 写？ | 用途 |
+| --- | --- | --- |
+| `scenario_capabilities` | 否 | 字段上限、词表、策略与当前场景数量 |
+| `scenario_list` | 否 | 查本地已有场景，避免重复创建 |
+| `scenario_skills` | 否 | 搜索本地 Skill，或按名字校验 `/技能名` 能否路由 |
+| `scenario_validate` | 否 | 校验草案、检查附件可读性、签发 10 分钟一次性 `confirmationToken` |
+| `scenario_create` | 是 | 凭 token 创建**本地**场景；不会覆盖、删除或发布标准场景 |
+
+边界：
+
+- 工具只产出 `LOCAL_CUSTOM`。`sourceType` / `isStandardPublished` / `readonlyForNormalUser` / `originScenarioId` 在 API 层被强制剥离；**管理员也不能通过工具把场景设成标准场景**，标准场景仍由管理员在面板勾选。
+- `scenario_validate` 只检查附件（可读、非空、≤10 MiB、sha256），不写盘；`scenario_create` 才把附件复制进 `<dataDir>/attachments/`，失败会回滚本次已复制的文件。
+- token 绑定当前会话、一次性、10 分钟过期；附件在确认后变化会返回 `TOKEN_STALE`。
+- 工具依赖宿主提供 `tools` 服务；旧宿主没有该服务时插件正常启动，只是不注册这 5 个工具。
+
+配套 Skill 在 [`skill/create-scenario/SKILL.md`](skill/create-scenario/SKILL.md)。安装到用户级 Skill 目录（默认 `<DSH_HOME>/skills/create-scenario/`）后，用户说“把刚才的流程做成场景”或“建一个客户拜访场景”即可触发。
+
+安装时把整个 `skill/create-scenario/` 目录（含 `references/`）复制到 `<DSH_HOME>/skills/` 下；不要只复制 `SKILL.md`，否则字段规范、确认模板和工具契约都会缺失。插件包已包含该目录，升级插件后重新复制一次即可。Skill 依赖 1.16.0+ 的 5 个工具：先让用户确认 `scenario_capabilities` 能返回能力，再开始创建。
 
 ---
 
@@ -517,14 +542,14 @@ pnpm add link:D:\GitProject\crm-dsh-plug
 ## 8. 开发与验收
 
 ```powershell
-node --test          # 222 个用例：schema / 激活栈 / 存档 / 上下文块 / 客户端纯函数 / Skill 目录 / 登录身份 / 业务门面 / MCP 契约 / HTTP / 资产路由 / 整装集成
+node --test          # 245 个用例：schema / 激活栈 / 存档 / 上下文块 / 客户端纯函数 / Skill 目录 / 登录身份 / 业务门面 / MCP 契约 / HTTP / 资产路由 / 创建场景工具 / 整装集成
 node scripts/check.mjs   # 交付前自检：清单字段、被引用文件、客户端加载方式、主题变量、locale、bundle patch
 ```
 
 测试覆盖的关键行为：
 
-- 缺 `description` 必须报错；`pinnedSkills` 去重且保持顺序；看不见的 Skill 只警告、不谎称不存在；
-- 场景配置：预设附件类型/MIME/大小/数量与越界路径校验、`inputDraft` 与发布元数据、非法版本收敛、`sourceType` 兜底；
+- `description` 是选填（留空也能保存）；`pinnedSkills` 去重且保持顺序；看不见的 Skill 只警告、不谎称不存在；
+- 场景配置：预设附件（任意类型、MIME 兜底、大小/数量与越界路径校验）、`inputDraft` 与发布元数据、非法版本收敛、`sourceType` 兜底；
 - Skill 目录：frontmatter 解析、目录扫描去重排序、目录缺失静默降级；
 - 激活栈（`lib/core/activation.js`）：旧存档（只有 `scenarioId`）升级成单元素栈、坏记录丢弃、`stack: false` 替换 / `stack: true` 追加且保留注入进度、逐个移除到空即消失、`pruneActivations` 的过期/闲置/悬空/超限四类计数；
 - 存档原子写、`changed:false` 不落盘、损坏隔离、版本降级保护、激活记录 7 天 + 24 小时闲置 + 悬空 + 上限 50 条裁剪；
@@ -542,6 +567,7 @@ node scripts/check.mjs   # 交付前自检：清单字段、被引用文件、�
 - 场景卡片视觉：标题两行、介绍两行 + `title` 全文、技能行不换行、公司标准卡的附件只留 `📌 n` 徽标；
 - 技能路由（1.9.0）：`skills.check` 把技能判成 `ok` / `missing` / `not-routable` / `command-clash` / `user-disabled` 五类、只有 `ok` 进 `skillTokens`、空名单不读技能仓库、重复名字去重、`cwd` 参与分层解析、`bootstrap` 下发 `skillRoutePrefill` / `autoInstallSkills`；
 - 预填拼装（1.9.0）：token 行在模板之前、任一侧为空都不留空行、`stripSkillTokens` 只吃「整行都是 `/kebab-case`」的行（正文里的 `/usr/bin`、`5/8` 不动）、`isKnownTemplate` 认得被宿主搬过来的旧草稿、只缺 token 前缀的草稿不重写；
+- 创建场景工具（1.16.0）：只产出 `LOCAL_CUSTOM`、伪造标准字段被剥离、`scenario_validate` 不落盘、未确认拒绝、token 一次性/10 分钟过期/绑定会话、附件确认前不写盘/确认后变化拒绝、保存失败回滚已复制附件、保留指令与缺失 Skill 被拦、`scenario_list` / `scenario_skills` 可查；
 - 标准场景同步：`toRemoteWritePayload` 的顶层只保留服务端契约字段（`icon` / `businessSystem` 放进 `scenarioPayload`），并断言「推上去再拉回来」业务系统不丢；
 - HTTP：403/405/415/400/500 全分支、业务 `ok:false` 结构化失败、堆栈不外泄、资产路由 404；
 - 整装：`apply()` 真的挂上 `/crm-workspace/api`、建卡→激活→注入闭环、指令注册与执行、重启后配置仍在。
@@ -561,7 +587,7 @@ lib/
     state.js      存档读写（原子写、损坏隔离、版本保护）
     activation.js 激活栈与生命周期（叠加/移除/注入进度/过期闲置回收），纯函数
     workspaces.js 业务系统 → 工作区的解析与创建（标题/目录命中复用，缺失时建目录 + 建工作区）
-    assets.js     预设附件资产目录（类型校验、防目录穿越）
+    assets.js     预设附件资产目录（文件名/路径校验、防目录穿越）
     registry.js   公司标准场景注册中心客户端（列表/发布/下载）
     block.js      注入块组装（names / brief / full / reminder 四档，含附件边界声明）
     api.js        业务门面（含 diagnostics）

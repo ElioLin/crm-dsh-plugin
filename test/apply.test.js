@@ -26,6 +26,7 @@ function fakeContext({ skills } = {}) {
   const handlers = new Map();
   const routes = [];
   const commands = [];
+  const toolDefinitions = [];
   const disposers = [];
   const logs = [];
 
@@ -65,6 +66,17 @@ function fakeContext({ skills } = {}) {
           },
         };
       }
+      if (deps.includes('tools')) {
+        child.tools = {
+          register(definition) {
+            toolDefinitions.push(definition);
+            return () => {
+              const index = toolDefinitions.indexOf(definition);
+              if (index >= 0) toolDefinitions.splice(index, 1);
+            };
+          },
+        };
+      }
       callback(child);
     },
     reflect: {
@@ -78,7 +90,7 @@ function fakeContext({ skills } = {}) {
       return undefined;
     },
   };
-  return { ctx: base, handlers, routes, commands, logs, logger };
+  return { ctx: base, handlers, routes, commands, toolDefinitions, logs, logger };
 }
 
 function fakeReq(body) {
@@ -157,6 +169,19 @@ test('cloneWithText 保留原消息结构，只替换文本与 id', () => {
   assert.deepEqual(rich.content, [{ type: 'text', text: 'block' }]);
   assert.equal(cloneWithText(null, 'x', 'c'), undefined);
   assert.equal(cloneWithText({ id: 'm3' }, 'x', 'd'), undefined);
+});
+
+test('apply 注册 5 个创建场景工具，并在卸载时清理', async () => {
+  const app = await boot();
+  assert.deepEqual(
+    app.toolDefinitions.map((definition) => definition.name).sort(),
+    ['scenario_capabilities', 'scenario_create', 'scenario_list', 'scenario_skills', 'scenario_validate'],
+  );
+  for (const definition of app.toolDefinitions) {
+    assert.equal(typeof definition.execute, 'function');
+    assert.equal(typeof definition.output.render, 'function');
+    assert.equal(definition.parameters.type, 'object');
+  }
 });
 
 test('启动即挂载 /crm-workspace/api，并能完成建卡 → 激活 → 注入闭环', async () => {

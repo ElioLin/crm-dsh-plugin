@@ -860,6 +860,49 @@ test('toRemoteWritePayload 产出嵌套 scenarioPayload，且绝不携带 versio
   assert.equal('revision' in put, false);
 });
 
+test('写请求把本地草稿状态与空分类改成服务端能接受的取值', () => {
+  // 实测服务端契约：status 只接受 PUBLISHED | ARCHIVED（没有 DRAFT），
+  // category 至少 1 个字符；本地允许草稿与空分类，所以写请求要兜底。
+  const draft = toRemoteWritePayload({ scenarioId: 'crm_ppt', title: '月度汇报', status: 'DRAFT', category: '' }, false);
+  assert.equal(draft.status, 'PUBLISHED');
+  assert.equal(draft.category, '未分类');
+
+  const archived = toRemoteWritePayload({ scenarioId: 'crm_ppt', title: '月度汇报', status: 'ARCHIVED' }, false);
+  assert.equal(archived.status, 'ARCHIVED');
+
+  const kept = toRemoteWritePayload({ scenarioId: 'crm_ppt', title: '月度汇报', category: ' 核心单据管控 ' }, false);
+  assert.equal(kept.category, '核心单据管控');
+
+  // description 也是服务端必填且要求 ≥1 字符；本地允许留空，写请求回退成标题
+  const noDescription = toRemoteWritePayload({ scenarioId: 'crm_ppt', title: '月度汇报', description: '' }, false);
+  assert.equal(noDescription.description, '月度汇报');
+});
+
+test('服务端 zod 校验失败时把 issues 拼进错误消息，便于定位字段', async () => {
+  const fetchImpl = async () =>
+    new Response(
+      JSON.stringify({
+        error: {
+          code: 'DSH_SCENARIO_INPUT_INVALID',
+          message: 'The request did not match the strict DSH scenario contract.',
+          issues: [
+            { path: 'category', message: 'String must contain at least 1 character(s)' },
+            { path: 'status', message: "Invalid enum value. Expected 'PUBLISHED' | 'ARCHIVED'" },
+          ],
+        },
+        correlationId: 'cid-1',
+      }),
+      { status: 400, headers: { 'content-type': 'application/json' } },
+    );
+  const registry = createRegistry({ apiBaseUrl: 'http://crm.example.com', getToken: async () => 't', fetchImpl });
+  const result = await registry.createScenario({ scenarioId: 'crm_x', title: 'x' });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, 'DSH_SCENARIO_INPUT_INVALID');
+  assert.match(result.message, /strict DSH scenario contract/);
+  assert.match(result.message, /category：String must contain at least 1 character\(s\)/);
+  assert.match(result.message, /status：Invalid enum value/);
+});
+
 test('fromRemoteScenario 展平 scenarioPayload、标记只读并拼接附件下载地址', () => {
   const card = fromRemoteScenario(remoteScenario(), DEFAULT_MCP_API_BASE_URL);
   assert.equal(card.scenarioId, 'crm_std_visit');
@@ -969,6 +1012,59 @@ test('canManageStandardScenario=true：可创建、编辑（服务端升版）�
   assert.deepEqual(registry.state.calls.delete, ['crm_std_new']);
   assert.equal(store.findScenario('crm_std_new'), undefined);
   assert.ok(store.deletedScenarioIds().includes('crm_std_new'));
+});
+
+test('本地场景第一次勾选「设为标准场景」走新建，不会去 PUT 一个远端还不存在的场景', async () => {
+  // 现象回归：本地卡 crm_ppt 勾选发布时，首发被误判成「编辑已有标准场景」，
+  // 于是 PUT /api/dsh/scenarios/crm_ppt，服务端回 404「Standard scenario was not found.」
+  const registry = createFakeMcp({ auth: authManager, scenarios: [] });
+  const { api, store } = await makeApi({ registry });
+
+  const saved = await api.saveScenario({ draft: { ...baseDraft, scenarioId: 'crm_ppt', slashCommand: '/ppt' } });
+  assert.equal(saved.ok, true, JSON.stringify(saved));
+  assert.equal(saved.card.sourceType, 'LOCAL_CUSTOM');
+
+  // 编辑器勾选「设为标准场景」时会把 draft.sourceType 一起改成 COMPANY_STANDARD
+  const published = await api.saveScenario({
+    draft: {
+      ...saved.card,
+      sourceType: 'COMPANY_STANDARD',
+      isStandardPublished: true,
+      readonlyForNormalUser: true,
+    },
+    previousId: 'crm_ppt',
+  });
+  assert.equal(published.ok, true, JSON.stringify(published));
+  assert.equal(registry.state.calls.update.length, 0, '远端没有这个场景时不能发 PUT');
+  assert.equal(registry.state.calls.create.length, 1);
+  assert.equal(registry.state.calls.create[0].scenarioId, 'crm_ppt');
+  assert.equal(published.card.sourceType, 'COMPANY_STANDARD');
+  assert.equal(published.card.isStandardPublished, true);
+  // 同一 scenarioId 不能同时留下本地卡和标准卡
+  assert.equal(store.scenarios().filter((card) => card.scenarioId === 'crm_ppt').length, 1);
+  assert.equal(store.findScenario('crm_ppt').sourceType, 'COMPANY_STANDARD');
+});
+
+test('远端标准场景已被删除时，保存会退回新建而不是把 404 抛给用户', async () => {
+  const registry = createFakeMcp({ auth: authManager, scenarios: [remoteScenario()] });
+  const { api } = await makeApi({ registry });
+
+  const installed = await api.installCompanyScenario({ scenarioId: 'crm_std_visit' });
+  assert.equal(installed.ok, true, JSON.stringify(installed));
+
+  // 管理员在别处删掉了这个标准场景，本地副本还在
+  registry.state.scenarios.delete('crm_std_visit');
+
+  const resaved = await api.saveScenario({
+    draft: { ...installed.card, title: '重新发布' },
+    previousId: 'crm_std_visit',
+  });
+  assert.equal(resaved.ok, true, JSON.stringify(resaved));
+  assert.equal(registry.state.calls.update.length, 1, '先按更新试一次');
+  assert.equal(registry.state.calls.create.length, 1, '404 后要退回新建');
+  assert.equal(resaved.publish.recreated, true);
+  assert.equal(resaved.card.title, '重新发布');
+  assert.equal(resaved.card.sourceType, 'COMPANY_STANDARD');
 });
 
 test('标准场景编辑会调用附件上传/删除接口，并在服务端升版后同步本地', async () => {
@@ -1191,11 +1287,27 @@ test('场景预设附件可上传，并可被写进卡片保存', async () => {
   assert.equal(saved.card.presetAttachments[0].sha256, uploaded.attachment.sha256);
 });
 
-test('saveAttachment 拒绝不支持的类型与空内容', async () => {
+test('saveAttachment 接受任意文件类型，仅拒绝空内容', async () => {
   const { api } = await makeApi();
-  const wrongType = await api.saveAttachment({ fileName: 'setup.exe', dataBase64: 'AAAA' });
-  assert.equal(wrongType.ok, false);
-  assert.match(wrongType.message, /不支持的附件类型/);
+  const pptx = await api.saveAttachment({
+    fileName: '季度汇报.pptx',
+    mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    dataBase64: Buffer.from('PPTX-BYTES').toString('base64'),
+  });
+  assert.equal(pptx.ok, true, JSON.stringify(pptx));
+  assert.match(pptx.attachment.localPathOrUrl, /^att_.*\.pptx$/);
+  assert.equal(
+    pptx.attachment.mimeType,
+    'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  );
+
+  // 非 ASCII 后缀不写进落盘名：存储路径必须满足 SAFE_RELATIVE_PATH。
+  const oddSuffix = await api.saveAttachment({
+    fileName: '说明.文档',
+    dataBase64: Buffer.from('ODD-SUFFIX').toString('base64'),
+  });
+  assert.equal(oddSuffix.ok, true, JSON.stringify(oddSuffix));
+  assert.doesNotMatch(oddSuffix.attachment.localPathOrUrl, /\./);
 
   const empty = await api.saveAttachment({ fileName: '模板.docx', dataBase64: '' });
   assert.equal(empty.ok, false);
@@ -1253,7 +1365,33 @@ test('activationState 把预设附件转成可拉取的下载地址', async () =
   assert.equal(state.draft.attachments[0].fileName, '字段清单.csv');
   assert.equal(state.draft.attachments[0].role, 'SCENARIO_PRESET');
   assert.match(state.draft.attachments[0].url, /^\/crm-workspace\/asset\//);
-  assert.equal(state.draft.attachments[0].localPathOrUrl, undefined);
+  // 编辑弹窗会把卡片视图里的附件原样交回保存，所以内部路径必须一起下发：
+  // 只给 url 时再保存一次就会误报「缺少合法的存储路径」。
+  assert.match(state.draft.attachments[0].localPathOrUrl, /^att_.+\.csv$/);
+});
+
+test('卡片视图里的预设附件可以原样交回保存（编辑后再存不丢路径）', async () => {
+  const { api } = await makeApi();
+  const uploaded = await api.saveAttachment({
+    fileName: '月度工作报告模板.pptx',
+    dataBase64: Buffer.from('pptx-bytes').toString('base64'),
+  });
+  const saved = await api.saveScenario({
+    draft: { ...baseDraft, presetAttachments: [uploaded.attachment] },
+  });
+  assert.equal(saved.ok, true, JSON.stringify(saved));
+
+  // 编辑弹窗的初值来自 bootstrap 的卡片视图：用户不动附件、只改标题再保存
+  const boot = await api.bootstrap({});
+  const card = boot.scenarios.find((item) => item.scenarioId === saved.card.scenarioId);
+  assert.ok(card, 'bootstrap 里应能读到刚保存的场景');
+  const again = await api.saveScenario({
+    draft: { ...card, title: '改个标题' },
+    previousId: card.scenarioId,
+  });
+  assert.equal(again.ok, true, JSON.stringify(again));
+  assert.equal(again.card.presetAttachments.length, 1);
+  assert.equal(again.card.presetAttachments[0].fileName, '月度工作报告模板.pptx');
 });
 
 test('叠加场景时，输入框带入的预设附件取整个栈的并集', async () => {

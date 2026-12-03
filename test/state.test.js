@@ -148,7 +148,7 @@ test('存档保留场景预设附件与发布元数据，坏附件被静默丢�
         fileSize: 2048,
         role: 'SCENARIO_PRESET',
       },
-      { attachmentId: 'att_bad', fileName: 'payload.exe', localPathOrUrl: 'payload.exe' },
+      { attachmentId: 'att_bad', fileName: 'payload.exe', localPathOrUrl: '../payload.exe' },
     ],
   };
   const { doc } = sanitizeDoc({ version: 1, scenarios: [stored], activations: {} });

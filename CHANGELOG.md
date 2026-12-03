@@ -1,5 +1,133 @@
 # 变更记录
 
+## 1.16.1
+
+修复 `scenario_validate` 的工具输出没有携带 `confirmationToken`，导致模型无法继续调用 `scenario_create` 的问题。
+
+### 修复
+
+- `scenario_validate` 的渲染文本现在明确输出一次性确认令牌；确认卡仍不向用户展示令牌。
+- 新增回归用例：验证工具输出中必须包含 `confirmationToken`。
+- 测试数：245。
+
+## 1.16.0
+
+新增「用 Skill 创建场景」：模型可以通过 5 个 Host 工具，把一次会话或用户口述编译成一张**本地**场景卡。
+
+### 新增：模型工具
+
+- `scenario_capabilities`：字段上限、图标/业务系统/分类词表、只允许本地场景的策略、当前场景数量。
+- `scenario_list`：按关键词列出现有本地场景，避免重复创建。
+- `scenario_skills`：搜索本地 Skill，或按名字校验 `/技能名` 能否真正路由（`missing` / `unroutable` / `clashing` / `disabled`）。
+- `scenario_validate`：只读校验草案，检查保留指令、附件可读性/大小/sha256，签发 10 分钟一次性 `confirmationToken`；不写存档、不写附件。
+- `scenario_create`：凭 token 创建本地场景；唯一写操作，不覆盖、不删除，也不发布标准场景。
+- 新增 `skill/create-scenario/`：`SKILL.md` + 字段规范、会话萃取、确认卡、工具契约、示例与评测。
+
+### 安全边界
+
+- 工具层强制剥离 `sourceType` / `isStandardPublished` / `readonlyForNormalUser` / `originScenarioId`；即使调用方伪造这些字段，也只会得到 `LOCAL_CUSTOM`。标准场景仍只能由管理员在面板勾选。
+- 创建必须经过「校验 → 展示完整草案 → 用户明确确认 → 凭 token 创建」；`confirmed` 不是 `true` 时直接拒绝。
+- 附件在 `scenario_validate` 阶段只检查、不写盘；`scenario_create` 才复制进 `<dataDir>/attachments/`，保存失败会回滚本次已复制的文件；附件在确认后变化返回 `TOKEN_STALE`。
+- token 绑定当前会话、一次性、10 分钟过期；未知/过期/重复使用都有明确错误码。
+- 旧宿主没有 `tools` 服务时插件正常启动，只是不注册这 5 个工具。
+
+### 验证
+
+- `node --test`：全量用例全绿（新增 15 个工具用例 + 1 个整装注册用例）。
+- 覆盖：只允许本地、伪造标准字段被剥离、未确认拒绝、token 一次性/会话绑定/过期、附件确认前不写盘、附件变化拒绝、保存失败回滚、保留指令与缺失 Skill、`scenario_list` / `scenario_skills`。
+
+## 1.15.2
+
+修好「本地场景勾选设为标准场景」报 `更新公司标准场景失败：Standard scenario was not found.` 的问题。
+
+### 修复：首发被误判成更新
+
+- 编辑器勾选「设为标准场景」时会把 `draft.sourceType` 一起改成 `COMPANY_STANDARD`；
+  `saveScenario` 原来拿这个字段判断「正在编辑标准场景」，于是本地卡第一次发布也走
+  `updateStandardScenario`，`PUT /api/dsh/scenarios/<本地 id>`——远端根本没有这个场景，
+  服务端回 404 `Standard scenario was not found.`。
+- 现在只按「上一版本来就是标准场景」（`sourceType === COMPANY_STANDARD` 或
+  `isStandardPublished === true`）判断编辑；draft 上的 `sourceType` 只表示「想发布」，
+  首发走新建（服务端 create 是 upsert 语义，已实测同一 `scenarioId` 会直接覆盖并升版）。
+- 本地卡升级成标准卡时 `scenarioId` 不变，`createStandardScenario` 会先按 id 剔掉旧的本地卡
+  再写入，避免列表里出现两张同 id 的卡片。
+
+### 修复：远端已删时仍能重新发布
+
+- 管理员在别处删掉标准场景、本地还留着副本时，`updateStandardScenario` 只会得到 404；
+  `saveScenario` 现在识别 `DSH_SCENARIO_NOT_FOUND` / 404 后退回新建，结果里带
+  `publish.recreated = true`，不再把 404 原样抛给用户。
+
+### 修复：空介绍导致 400
+
+- 服务端 `description` 同样要求至少 1 个字符（本地是选填）。`toRemoteWritePayload`
+  为空时回退成标题，仍未填时用 `（暂无说明）`，本地保存值不变。
+
+### 验证
+
+- `node --test --test-isolation=none`：228 个用例全绿（新增首发走新建、远端被删回退新建
+  两组用例；空介绍兜底并入原有写请求用例）。
+- 新增的首发用例在旧逻辑下必然失败（PUT 打到不存在的远端场景），改后通过。
+
+## 1.15.1
+
+修好「编辑已有预设附件的场景再保存」与「发布成公司标准场景」两处保存失败。
+
+### 修复：卡片视图丢附件路径
+
+- 对外卡片视图（`api.js: publicAttachment`）以前把内部字段 `localPathOrUrl` 收起来、只留
+  `/crm-workspace/asset/<文件名>` 的 `url`。编辑弹窗的初值就是这份视图，用户不动附件、
+  只改别的字段再保存时，Host 收到的附件没有路径，于是误报
+  `presetAttachments: 「xxx.pptx」缺少合法的存储路径或下载地址`。
+- 现在对外视图一并下发 `localPathOrUrl`；`normalizePresetAttachments` 另加兜底：
+  只带 `url` 时从资产路由末段还原相对路径，远端 `http(s)` 地址原样保留
+  （兼容旧客户端与更早的存档）。
+
+### 修复：标准场景写请求被服务端 400
+
+- 实测服务端 `dshScenarioCreateSchema` / `dshScenarioUpdateSchema` 两条约束与本地不同：
+  `status` 只接受 `PUBLISHED | ARCHIVED`（没有 `DRAFT`），`category` 至少 1 个字符。
+  本地草稿发布成标准场景时正好两条都踩中，于是每次都回
+  `The request did not match the strict DSH scenario contract.`
+- `toRemoteWritePayload` 现在把非 `ARCHIVED` 的状态统一按 `PUBLISHED` 发出，
+  空分类兜底为 `未分类`；本地仍保留用户填的草稿状态与空分类。
+- 服务端 zod 的 `issues` 之前被丢掉，只吐一句套话；`extractFailure` 现在把
+  `字段：说明` 拼进错误消息，界面上能直接看出是哪一项不合规。
+
+### 验证
+
+- `node --test --test-isolation=none`：226 个用例全绿（新增卡片视图往返、状态/分类兜底、
+  issues 透出三组用例）。
+- 用插件自己的 `toRemoteWritePayload` 对真实控制面联调：创建（`DRAFT`→`PUBLISHED`、
+  空分类→`未分类`）201、上传 `.pptx` 201（v1.0.1，1 个附件）、列表可见、软删除 200。
+
+## 1.15.0
+
+场景预设附件不再卡文件类型。
+
+### 放开扩展名限制
+
+- 管理端「场景预设附件」上传不再只认 `.docx/.xlsx/.csv/.pdf/.md/.txt`：PPT（`.pptx` / `.ppt`）、
+  压缩包、图片以及无扩展名文件都能上传，`<input accept>` 一并取消
+  （`taxonomy.presetAttachmentExtensions` 下发空数组，客户端据此省略 `accept`）。
+- 后端三处校验同步放开：`schema.js` 的卡片校验、`assets.js` 的落盘、`registry.js` 的标准场景安装，
+  原先「类型不受支持」的拒绝分支已删除；保留的只有文件名/路径安全校验
+  （不允许 `..`、路径分隔符、NUL）。
+- 落盘名仍是 `attachmentId + 后缀`，非 ASCII 后缀（如 `.文档`）或超过 16 位的后缀会被省略，
+  避免存储路径违反 `SAFE_RELATIVE_PATH`；文件字节与 sha256 不受影响。
+- 未登记的扩展名按 `application/octet-stream` 下发，资产路由不猜 MIME，避免把上传内容按 HTML 同源渲染。
+
+### 兼容性
+
+- `bootstrap.taxonomy.presetAttachmentExtensions` 由 6 项白名单变为 `[]`（空数组 = 不限制）。
+  旧客户端把空数组拼成 `accept=""`，浏览器语义同样是不限制文件类型。
+- 公司标准场景服务端若仍按扩展名拒绝上传/发布，错误仍由服务端返回，本插件不吞掉。
+
+### 验证
+
+- `node --test --test-isolation=none`：222 个用例全绿（更新任意类型上传、中文后缀落盘相关断言）。
+- `node scripts/check.mjs`：7 组自检通过。
+
 ## 1.14.0
 
 让「预填」这件事在进入场景前、后都看得见，并把标准场景库补上业务系统筛选与搜索。
