@@ -5,7 +5,13 @@ import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import test from 'node:test';
 
-import { apply, cloneWithText, normalizeConfig, splitPackageSpec } from '../lib/index.js';
+import {
+  apply,
+  cloneWithText,
+  normalizeConfig,
+  readPlatformSessionToken,
+  splitPackageSpec,
+} from '../lib/index.js';
 import { DEFAULT_MCP_API_BASE_URL, DEFAULT_PLATFORM_USER_HEADER } from '../lib/core/constants.js';
 
 const scenarioDraft = {
@@ -158,6 +164,36 @@ test('normalizeConfig 的 apiBaseUrl 只有单一优先级并去掉末尾斜杠'
   assert.equal(normalizeConfig({}).authMode, 'auto');
   assert.equal(normalizeConfig({}).platformUserHeader, DEFAULT_PLATFORM_USER_HEADER);
   assert.equal(normalizeConfig({ platformUserHeader: ' X-WeCom-User-Id ' }).platformUserHeader, 'x-wecom-user-id');
+});
+
+test('readPlatformSessionToken 优先读取 DSH 0.2 的平台会话并去掉空白', async () => {
+  const calls = [];
+  const token = await readPlatformSessionToken([
+    {
+      async getPlatformSession() {
+        calls.push('session');
+        return { origin: 'https://buntu.example', token: '  session-token  ' };
+      },
+    },
+    {
+      async getBuntuToken() {
+        calls.push('legacy');
+        return 'legacy-token';
+      },
+    },
+  ]);
+  assert.equal(token, 'session-token');
+  assert.deepEqual(calls, ['session']);
+});
+
+test('readPlatformSessionToken 跳过未登录与异常服务', async () => {
+  const token = await readPlatformSessionToken([
+    { async getPlatformSession() { return null; } },
+    { async getPlatformSession() { throw new Error('signed out'); } },
+    {},
+    { getPlatformSession: 'not-a-function' },
+  ]);
+  assert.equal(token, '');
 });
 
 test('cloneWithText 保留原消息结构，只替换文本与 id', () => {

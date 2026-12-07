@@ -1,5 +1,20 @@
 # 变更记录
 
+## 1.18.2
+
+修复已登录 DSH 上仍显示「未认证」、自助登记从不发起请求的问题。
+
+### 修复
+
+- DSH 0.2.x 的账号服务不再暴露 `getToken / getAccessToken / getBuntuToken`，凭据改由 `getPlatformSession()` 返回（`{ origin, token, userId }`）。插件原来只探测旧方法，拿不到 token，`getIdentitySource()` 为空，`performSync` 判定没有凭据后直接跳过了自助登记，页面顶部便一直显示「未认证」。
+- `readHostToken()` 现在先调用 `deepseekAccount.getPlatformSession()` 取平台会话 token，再回退到旧方法、账号资料 token 字段与环境变量；未登录、服务缺失或方法抛错时保持原来的回退链。
+- 新增导出 `readPlatformSessionToken()`，把「从账号服务读平台会话」收敛成一个可测试的纯函数。
+
+### 验证
+
+- `node --test`：276 个用例全绿（新增 2 个平台会话用例）。
+- `node scripts/check.mjs` 通过。
+
 ## 1.18.1
 
 修复面板里点「立即升级」后提示「安装失败，已回滚到升级前的版本」。
