@@ -159,6 +159,15 @@ MCP 控制平面自 DSH-02 起支持按**事业体**或**指定用户**控制标
 
 第三条是协议层的已知边界：服务端收回可见性时**不会**下发任何清理指令，也不会写墓碑，所以「被收回」与「被删除」在协议上不可区分。插件的选择是宁可留一份看不见的副本，也不要因为一次误配置丢掉用户手上的场景与附件。同步结果里的 `unavailable` 数组 / `unavailableCount` 就是这件事的计数，日志与诊断都看它。
 
+### 3.2 自助登记（1.18.0）
+
+未在 MCP 后台「用户与事业体」建档的账号，打开标准场景页时插件会先调用 `POST /api/dsh/platform-users/register` 自动登记（`source=SELF_REGISTERED`），再重拉一次场景列表。登记只写名册：
+
+- `userName` 取 DSH 显示名（宿主账号资料 → `defaultAuthor` → 进程用户），**只用于展示**；服务端会清理控制字符并截断到 128 字符。
+- **`businessUnitApi` 始终为空**：RunAI 与小犇的事业体口径不同，插件不做映射。未分配事业体的账号只能看到「全员可见」场景；按事业体限定的场景仍需管理员在后台「用户与事业体」里分配。
+- 停用的身份路由或停用的用户档案不会被自助登记绕过：服务端返回 409，插件给出对应文案。
+- 自动登记失败（凭据缺失、网络、409）不阻塞本地场景；5 分钟内不重复尝试，手动点「同步」可强制重试。
+
 ---
 
 ## 4. 安装
@@ -348,7 +357,7 @@ pnpm add link:D:\GitProject\crm-dsh-plug
 | `diagnostics` | `{ sessionId?, host? }` | 插件诊断：版本、数据目录、存档版本、场景/激活计数、注入开关、当前会话激活栈、客户端上报的 slot 崩溃 |
 | `preview.injection` | `{ scenarioId, mode?: 'full'\|'reminder'\|'brief' }` | 管理员预览模型到底会看到什么；返回 `mode` 与 `characters`。未开 `injectSkillBodies` 时首次为 `names`、后续为 `brief` |
 | `scenario.attachment.save` | `{ fileName, mimeType?, dataBase64 }` | 上传场景预设附件到 `<dataDir>/attachments/`（不限制扩展名；中文/超长后缀不写进落盘名），返回 `{ attachment, url }` |
-| `registry.list` | `{ refresh? }` | 调用 `GET /api/dsh/scenarios?includeDeleted=true`，同步公司标准场景并静默升级/卸载本地已安装标准场景；同时带回 `businessUnits`（事业体词表）与 `unavailableScenarioIds`（已安装但当前不可见的场景） |
+| `registry.list` | `{ refresh? }` | 调用 `GET /api/dsh/scenarios?includeDeleted=true`，同步公司标准场景并静默升级/卸载本地已安装标准场景；同时带回 `businessUnits`（事业体词表）与 `unavailableScenarioIds`（已安装但当前不可见的场景）。【1.18.0】认证失败且本机有可用凭据时，先自助登记再重拉一次 |
 | `registry.businessUnits` | `{ refresh? }` | 【1.17.0】读 `GET /api/dsh/business-units`：可见范围选择器的事业体词表（5 分钟缓存；未认证返回空数组） |
 | `registry.platformUsers` | `{ query }` | 【1.17.0】读 `GET /api/dsh/platform-users?q=`：白名单选择器的人员检索，**仅管理者**（其他人 403 `DSH_SCENARIO_PERMISSION_DENIED`）；空关键词不发请求 |
 | `scenario.permission` | `{ refresh? }` | 调用 `GET /api/dsh/scenarios/permission`；前端只认 `auth.canManageStandardScenario` |
@@ -555,7 +564,7 @@ pnpm add link:D:\GitProject\crm-dsh-plug
 | 从场景进来，点输入框里的 `/技能名` 只是弹出指令菜单 | 草稿里那个 token 没被 lexicon 认成引用（技能目录还没结算，名字不在名字表里） | 插件会把自己的 `skills.list` 名字表并入 lexicon（`crm-workspace-skill` 源）；若仍不生效，确认该技能在 `skills.list` 里且名字是 kebab-case。1.11.1+ 的预填不再依赖写入时序，光标落进 token 后按一次空格/回车也会重新扫描 |
 | 点输入框里的技能 chip 没打开右侧栏 | 该技能在宿主侧找不到 `SKILL.md` 路径（内置技能包没有文件路径），或宿主没装 `sidebarRight` 服务 | 插件侧的 `skills.check` 只认有文件路径的技能；此时正文仍会随 `/技能名` 注入本次请求，只是没有本地预览，场景栏里也有同一入口 |
 | 点场景栏里的技能名没打开右侧栏 | 该技能没有文件路径（来自内置技能包），或宿主没装 `sidebarRight` 服务 | 会弹出「没有可打开的文件路径」提示；此时正文仍会随 `/技能名` 注入本次请求，只是没有本地预览 |
-| 「标准场景」为空 | 未配置/无法访问 `apiBaseUrl`，请求未认证，或远端返回 0 条 | 检查 `apiBaseUrl`；点「同步」看 Host 日志里的 HTTP 状态与 `correlationId` |
+| 「标准场景」为空 | 未配置/无法访问 `apiBaseUrl`，请求未认证，或远端返回 0 条 | 检查 `apiBaseUrl`；1.18.0 起未建档会自动登记，若仍为空先看提示里的 409 原因（身份路由/档案停用），再点「同步」看 Host 日志里的 HTTP 状态与 `correlationId` |
 | 页签显示「未认证」 | 既没有 `internal_bearer` 凭据也没有可用 Buntu Token | 优先补部署客户端 Token：环境变量或 `<DSH_HOME>/.env` 写 `CRM_MCP_CLIENT_TOKEN=…`（控制面的 `MCP_CLIENT_TOKEN`），用户身份会从 `<DSH_HOME>/identity.json` 的 `salary_id` 自动补齐；仍不行再看 `buntuToken`。控制面要求两个头：`Authorization: Bearer <客户端 Token>` + `X-Platform-User-Id: <薪号>` |
 | 标准场景没有编辑/删除按钮 | 服务端 `auth.canManageStandardScenario !== true` | 这是权限红线：普通用户只能「进入场景 / 复制为本地场景 / 下载到本地」 |
 | 抽屉里没有「设为插件标准场景」 | 当前账号没有标准场景管理权限（`auth.canManageStandardScenario !== true`），或权限请求失败 | 这是刻意的：无权限时整块不渲染，避免用户勾了之后白保存；让管理员补权限 |
@@ -593,7 +602,7 @@ node scripts/check.mjs   # 交付前自检：清单字段、被引用文件、�
 - 注入块：顺序、缺失标注、预算截断、`names → brief` 与 `full → reminder` 两条分级链、叠加 N 个场景时拼 N 个块并在块内注明、预填模板「已经随用户消息一起提交 / 没有一起发出来」两种文案、预设附件的附件边界声明、对象/动作/入口不再预设；
 - 输入框契约：`activationState.draft` 的 `reference`（`/场景名称`，仅供参考）、`welcome`（场景介绍投影）、`inputDraft` 必填预填、附件带可拉取 URL 且不泄露落盘路径；`seededDraftTextFor` 只吃 `inputDraft`、`shouldClearSeededDraft` 的四个边界（`test/client.test.js` 用 `node:vm` 直接加载 `lib/client.js` 的 `__pure` 出口）；
 - 创建人：只用 DSH 身份（宿主账号资料 / `defaultAuthor` / 进程用户），MCP 的 `crmUsername` 不参与、前端伪造无效、编辑保留原创建人；
-- 公司标准场景：默认地址、Buntu/internal_bearer 身份头、8 个 `/api/dsh` 接口、写请求剔除 `version/revision/createdAt/updatedAt/presetAttachments`、`revision/version` 自动升级、`sha256` 附件增量同步、`deletedScenarioIds` 自动卸载、普通用户只读与「复制为本地场景」；
+- 公司标准场景：默认地址、Buntu/internal_bearer 身份头、9 个 `/api/dsh` 接口（1.18.0 增加自助登记）、写请求剔除 `version/revision/createdAt/updatedAt/presetAttachments`、`revision/version` 自动升级、`sha256` 附件增量同步、`deletedScenarioIds` 自动卸载、普通用户只读与「复制为本地场景」；
 - 新会话带入：只有 `inputDraft` 的预填（不再有 `/场景名称` 首行）、空白会话的「场景开场」卡片、`SCENARIO_PRESET` 附件自动挂载、无权限时抽屉不渲染发布入口、「进入场景」必须落在主面板当前会话（不用 `sessions.list.current` / `ctx.sessions.open`）；
 - 多场景：同一会话叠加两个场景后注入两个块、`activation.deactivate` 摘一个后仍剩一个、摘空后 `store.activation()` 为 `undefined`、超过 8 个被拒绝、`diagnostics` 报出 `lifecycle.ttlHours / idleHours` 与当前会话的激活栈；
 - 业务系统：`businessSystem` 必填（缺就报错、超长与保留字符被拒）、`category` 选填、自定义系统名派生稳定 key（`CRM → crm`、`其他 → other`、中文名走 slug/哈希）、1.6.x 老存档 coerce 成 `CRM`、公司标准场景缺字段时按 `CRM` 兜底；
@@ -607,6 +616,7 @@ node scripts/check.mjs   # 交付前自检：清单字段、被引用文件、�
 - 创建场景工具（1.16.0）：只产出 `LOCAL_CUSTOM`、伪造标准字段被剥离、`scenario_validate` 不落盘、未确认拒绝、token 一次性/10 分钟过期/绑定会话、附件确认前不写盘/确认后变化拒绝、保存失败回滚已复制附件、保留指令与缺失 Skill 被拦、`scenario_list` / `scenario_skills` 可查；
 - 标准场景同步：`toRemoteWritePayload` 的顶层只保留服务端契约字段（`icon` / `businessSystem` 放进 `scenarioPayload`），并断言「推上去再拉回来」业务系统不丢；
 - 可见范围（1.17.0 / DSH-02）：同步三态（可见升级 / 墓碑卸载 / 不可见保副本且不清激活，恢复后摘掉 `remoteUnavailable` 且不产生重复卡）、`scope` 只走顶层不混进 `scenarioPayload`、「没动过范围」等价于不发 `scope`、`RESTRICTED` 空授权在写路径被拦在读档路径不拦、事业体编码 trim + 去重但大小写原样、`crmUsername = null` 的只读账号可安装 `ALL` 场景且拿不到人员检索、老存档缺 `scopeMode` 按 `ALL` 读出来；
+- 自助登记（1.18.0）：201/200/409 映射、`platformUser:null` 也视为成功、登记后只重拉一次列表、失败 5 分钟冷却与手动同步强制重试、`register:false` 不写名册、未配置 registry 时给出可读原因；
 - HTTP：403/405/415/400/500 全分支、业务 `ok:false` 结构化失败、堆栈不外泄、资产路由 404；
 - 整装：`apply()` 真的挂上 `/crm-workspace/api`、建卡→激活→注入闭环、指令注册与执行、重启后配置仍在。
 

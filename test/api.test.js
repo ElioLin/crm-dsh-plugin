@@ -65,6 +65,13 @@ const authManager = {
   canManageStandardScenario: true,
 };
 
+const authAnon = {
+  authenticated: false,
+  platformUserId: null,
+  crmUsername: null,
+  canManageStandardScenario: false,
+};
+
 function clone(value) {
   return JSON.parse(JSON.stringify(value));
 }
@@ -747,6 +754,74 @@ test('auto 模式解析不到内部凭据时回退到 Buntu 双头', async () =>
   assert.equal(registry.getIdentitySource(), 'buntu_token');
 });
 
+test('自助登记接口只发展示名，平台用户编号来自凭据', async () => {
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    calls.push({ url, init });
+    return new Response(
+      JSON.stringify({
+        created: true,
+        authenticated: true,
+        platformUser: {
+          platformUserId: 'P61979',
+          userName: '张三',
+          businessUnitApi: null,
+          enabled: true,
+          source: 'SELF_REGISTERED',
+        },
+      }),
+      { status: 201, headers: { 'content-type': 'application/json' } },
+    );
+  };
+  const registry = createRegistry({
+    apiBaseUrl: 'http://crm.example.com',
+    getToken: async () => 'buntu-token',
+    fetchImpl,
+  });
+  const result = await registry.registerCurrentUser({ userName: '  张三  ', platformUserId: 'spoofed' });
+  assert.equal(result.ok, true);
+  assert.equal(result.created, true);
+  assert.equal(result.platformUser.platformUserId, 'P61979');
+  assert.equal(result.platformUser.businessUnitApi, null);
+  assert.equal(result.platformUser.source, 'SELF_REGISTERED');
+  assert.equal(calls[0].url, 'http://crm.example.com/api/dsh/platform-users/register');
+  assert.equal(calls[0].init.method, 'POST');
+  assert.deepEqual(JSON.parse(calls[0].init.body), { userName: '张三' });
+  assert.equal(calls[0].init.headers.authorization, 'Bearer buntu-token');
+});
+
+test('自助登记：已有启用身份路由时 200 且 platformUser 为 null', async () => {
+  const registry = createRegistry({
+    apiBaseUrl: 'http://crm.example.com',
+    getToken: async () => 'buntu-token',
+    fetchImpl: async () =>
+      new Response(JSON.stringify({ created: false, authenticated: true, platformUser: null }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+  });
+  const result = await registry.registerCurrentUser({});
+  assert.equal(result.ok, true);
+  assert.equal(result.created, false);
+  assert.equal(result.platformUser, null);
+});
+
+test('自助登记失败保留服务端错误码', async () => {
+  const registry = createRegistry({
+    apiBaseUrl: 'http://crm.example.com',
+    getToken: async () => 'buntu-token',
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({ code: 'DSH_PLATFORM_USER_DISABLED', message: 'This platform user profile is disabled.' }),
+        { status: 409, headers: { 'content-type': 'application/json' } },
+      ),
+  });
+  const result = await registry.registerCurrentUser({});
+  assert.equal(result.ok, false);
+  assert.equal(result.status, 409);
+  assert.equal(result.code, 'DSH_PLATFORM_USER_DISABLED');
+});
+
 test('自定义平台身份头会替代默认头名，并保留兼容别名', async () => {
   const calls = [];
   const fetchImpl = async (url, init) => {
@@ -1351,6 +1426,98 @@ test('公司页签返回本次同步实际使用的身份来源', async () => {
   delete registry.getIdentitySource;
   const fallback = await api.listCompanyScenarios({});
   assert.equal(fallback.identitySource, '');
+});
+
+test('未建档用户进入标准场景时自动登记并重拉列表', async () => {
+  const registry = createFakeMcp({ auth: authAnon, scenarios: [remoteScenario()] });
+  registry.getIdentitySource = () => 'buntu_token';
+  const registered = [];
+  registry.registerCurrentUser = async ({ userName }) => {
+    registered.push(userName);
+    registry.state.auth = { ...authNormal, businessUnitApi: null, businessUnitLabel: null };
+    return {
+      ok: true,
+      status: 201,
+      created: true,
+      authenticated: true,
+      platformUser: {
+        platformUserId: 'P9001',
+        userName,
+        businessUnitApi: null,
+        enabled: true,
+        source: 'SELF_REGISTERED',
+      },
+    };
+  };
+  const { api } = await makeApi({ registry });
+  const result = await api.listCompanyScenarios({});
+  assert.equal(result.ok, true);
+  assert.equal(result.auth.authenticated, true);
+  assert.equal(result.auth.businessUnitApi, null);
+  assert.equal(result.registration.created, true);
+  assert.deepEqual(registered, ['张三']);
+  assert.equal(registry.state.calls.list, 2, '登记后必须重拉一次列表');
+  assert.equal(result.scenarios.length, 1);
+});
+
+test('自助登记被停用路由拒绝时保留未认证状态与错误码', async () => {
+  const registry = createFakeMcp({ auth: authAnon, scenarios: [] });
+  registry.getIdentitySource = () => 'buntu_token';
+  registry.registerCurrentUser = async () => ({
+    ok: false,
+    status: 409,
+    code: 'DSH_PLATFORM_USER_ROUTE_DISABLED',
+    message: 'This platform user has a disabled identity route and no profile.',
+  });
+  const { api } = await makeApi({ registry });
+  const result = await api.listCompanyScenarios({});
+  assert.equal(result.ok, true);
+  assert.equal(result.auth.authenticated, false);
+  assert.equal(result.registration.code, 'DSH_PLATFORM_USER_ROUTE_DISABLED');
+  assert.equal(registry.state.calls.list, 1, '登记失败不得重拉列表');
+});
+
+test('自助登记失败后冷却期内不重复请求，手动刷新可强制重试', async () => {
+  const registry = createFakeMcp({ auth: authAnon, scenarios: [] });
+  registry.getIdentitySource = () => 'buntu_token';
+  let calls = 0;
+  registry.registerCurrentUser = async () => {
+    calls += 1;
+    return { ok: false, status: 409, code: 'DSH_PLATFORM_USER_DISABLED', message: 'disabled' };
+  };
+  const { api } = await makeApi({ registry });
+  await api.listCompanyScenarios({});
+  await api.listCompanyScenarios({});
+  assert.equal(calls, 1);
+  await api.listCompanyScenarios({ refresh: true });
+  assert.equal(calls, 2);
+});
+
+test('没有身份来源时不尝试自助登记', async () => {
+  const registry = createFakeMcp({ auth: authAnon, scenarios: [] });
+  registry.getIdentitySource = () => '';
+  let calls = 0;
+  registry.registerCurrentUser = async () => {
+    calls += 1;
+    return { ok: true, created: true };
+  };
+  const { api } = await makeApi({ registry });
+  const result = await api.listCompanyScenarios({});
+  assert.equal(calls, 0);
+  assert.equal(result.registration, undefined);
+});
+
+test('启动同步只读：register:false 不写名册', async () => {
+  const registry = createFakeMcp({ auth: authAnon, scenarios: [] });
+  registry.getIdentitySource = () => 'buntu_token';
+  let calls = 0;
+  registry.registerCurrentUser = async () => {
+    calls += 1;
+    return { ok: true, created: true };
+  };
+  const { api } = await makeApi({ registry });
+  await api.syncCompanyScenarios({ register: false });
+  assert.equal(calls, 0);
 });
 
 /* ── 预设附件 / 新会话契约 / 导出导入 ─────────────────────────── */

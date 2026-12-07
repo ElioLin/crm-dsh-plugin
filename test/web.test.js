@@ -84,6 +84,10 @@ test('方法白名单只包含登记过的接口', () => {
     'scenario.sync',
     'skills.check',
     'skills.list',
+    'update.apply',
+    'update.check',
+    'update.skip',
+    'update.status',
     'workspace.ensure',
   ]);
 });
@@ -120,6 +124,40 @@ test('权限 / 同步 / 复制副本接口转发到业务方法', async () => {
     ['sync', {}],
     ['fork', { scenarioId: 'crm_std_visit' }],
     ['export', { scenarioId: 'crm_std_visit', source: 'company' }],
+  ]);
+});
+
+test('更新检查 / 升级 / 跳过都走白名单转发', async () => {
+  const calls = [];
+  const api = {
+    async updateCheck(params) {
+      calls.push(['check', params]);
+      return { ok: true, updateAvailable: true, latest: '9.9.9' };
+    },
+    async updateStatus() {
+      calls.push(['status', {}]);
+      return { ok: true, phase: 'idle' };
+    },
+    async updateApply() {
+      calls.push(['apply', {}]);
+      return { ok: true, phase: 'installing' };
+    },
+    async updateSkip(params) {
+      calls.push(['skip', params]);
+      return { ok: true, skippedVersion: params.version };
+    },
+  };
+  const table = createDispatchTable(api);
+  const checked = await table.get('update.check')(api, { force: true });
+  assert.equal(checked.updateAvailable, true);
+  await table.get('update.status')(api, {});
+  await table.get('update.apply')(api, {});
+  await table.get('update.skip')(api, { version: '9.9.9' });
+  assert.deepEqual(calls, [
+    ['check', { force: true }],
+    ['status', {}],
+    ['apply', {}],
+    ['skip', { version: '9.9.9' }],
   ]);
 });
 

@@ -48,7 +48,9 @@
         # 自更新：查询新版本用的 registry。留空时按
         # 「DSH_PLUGIN_REGISTRY / npm_config_registry 环境变量 → profile 与 home 的 .npmrc → 官方源」
         # 依次推断；私有源通常只要用户机器的 .npmrc 配了 registry 与 _authToken 就无需改这里。
-        updateRegistry: ''
+        # 这里显式写成公司内部源：用户机器上的 .npmrc 未必有 @runner-corp 的 scope 映射，
+        # 留空会退回公共 npm 源去找私有包，检查更新永远 404、也不会弹提醒。
+        updateRegistry: 'http://crmmcptest.runner-corp.com.cn:9001/'
         # 是否在打开面板时检查新版本。关掉后不再主动查，也不弹升级提示；
         # 用户仍可在「插件」页手动升级（这条开关不影响 DSH 自身的插件管理）。
         autoUpdateCheck: true

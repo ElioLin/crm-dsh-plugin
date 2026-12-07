@@ -552,3 +552,86 @@ test('范围选择器读词表、允许手工填未建档编号、空词表给�
   assert.match(registry, /payload\.scope = scope/);
   assert.ok(!registry.includes('scenarioPayload.scope'), 'scope 不能混进 scenarioPayload');
 });
+
+test('后台同步只回 scenarios 时，标准场景页签状态不能丢掉其他字段', async () => {
+  const pure = await loadPure();
+  const current = {
+    loading: true,
+    scenarios: null,
+    businessUnits: [{ api: 'BU_A', label: '事业体 A' }],
+    unavailableScenarioIds: ['old-id'],
+    error: '',
+    fetchedAt: 1,
+  };
+  const next = pure.mergeCompanySnapshot(current, { scenarios: [{ scenarioId: 's1' }], fetchedAt: 2 });
+  assert.equal(next.loading, false);
+  assert.deepEqual(next.scenarios, [{ scenarioId: 's1' }]);
+  // 1.17.0 崩溃点：结果里没有这两项时，渲染层会读 undefined.length。
+  assert.deepEqual(next.businessUnits, current.businessUnits);
+  assert.deepEqual(next.unavailableScenarioIds, ['old-id']);
+  assert.equal(next.fetchedAt, 2);
+
+  // 即使从空状态合并，也必须补成数组，不能留下 undefined。
+  // 注意：数组来自 vm 沙箱，跨 realm 不能用 deepEqual 比较，按长度断言。
+  const empty = pure.mergeCompanySnapshot({ loading: true }, { scenarios: [] });
+  assert.ok(Array.isArray(empty.unavailableScenarioIds));
+  assert.equal(empty.unavailableScenarioIds.length, 0);
+  assert.ok(Array.isArray(empty.businessUnits));
+  assert.equal(empty.businessUnits.length, 0);
+  assert.equal(empty.fetchedAt, 0);
+
+  // 接线也要守住：两处同步都必须走合并函数，不能退回整对象替换。
+  const text = await source();
+  assert.match(text, /mergeCompanySnapshot\(current, result\)/);
+});
+
+test('渲染前把标准场景状态收敛成数组：undefined 不会传给 .length', async () => {
+  const pure = await loadPure();
+  const fallback = [{ scenarioId: 'fallback' }];
+  const lists = pure.companyListsOf(
+    { scenarios: undefined, businessUnits: undefined, unavailableScenarioIds: undefined },
+    fallback,
+  );
+  // 账户未建档 / 同步失败时 scenarios 可能还是 undefined：退回 bootstrap 的清单。
+  assert.deepEqual(lists.scenarios, fallback);
+  assert.ok(Array.isArray(lists.businessUnits));
+  assert.equal(lists.businessUnits.length, 0);
+  assert.ok(Array.isArray(lists.unavailableScenarioIds));
+  assert.equal(lists.unavailableScenarioIds.length, 0);
+
+  // 连兜底清单都没有时也要给空数组，渲染层的 .length / .filter 才不会抛。
+  const empty = pure.companyListsOf(undefined, undefined);
+  assert.ok(Array.isArray(empty.scenarios));
+  assert.equal(empty.scenarios.length, 0);
+});
+
+test('账号未建档 / 无事业体：同步失败文案要指向建档与授权', async () => {
+  const pure = await loadPure();
+  assert.match(pure.companyFailureMessage({ status: 401 }), /重新登录/);
+  assert.match(
+    pure.companyFailureMessage({ code: 'DSH_PLATFORM_USER_NOT_FOUND', message: 'x' }),
+    /建档/,
+  );
+  assert.match(
+    pure.companyFailureMessage({ code: 'DSH_IDENTITY_NOT_FOUND', message: 'x' }),
+    /建档/,
+  );
+  assert.match(
+    pure.companyFailureMessage({ status: 403, code: 'DSH_SCENARIO_PERMISSION_DENIED' }),
+    /事业体|权限/,
+  );
+  assert.match(
+    pure.companyFailureMessage({ status: 409, code: 'DSH_PLATFORM_USER_ROUTE_DISABLED' }),
+    /身份路由.*停用/,
+  );
+  assert.match(
+    pure.companyFailureMessage({ status: 409, code: 'DSH_PLATFORM_USER_DISABLED' }),
+    /档案已被管理员停用/,
+  );
+  assert.match(
+    pure.companyFailureMessage({ status: 401, code: 'DSH_SCENARIO_TOKEN_INVALID' }),
+    /登录凭据无效/,
+  );
+  // 后端原话保留，不要吞掉排障信息。
+  assert.equal(pure.companyFailureMessage({ message: '服务器抖了一下' }), '服务器抖了一下');
+});

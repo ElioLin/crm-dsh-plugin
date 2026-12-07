@@ -1,5 +1,77 @@
 # 变更记录
 
+## 1.18.0
+
+标准场景支持「自助登记」：账号未在 MCP 平台建档时，插件进入标准场景会自动登记平台用户，不再只给一句「请联系管理员补录」。
+
+### 新增
+
+- `registry.registerCurrentUser()`：调用 `POST /api/dsh/platform-users/register`，把 DSH 显示名作为 `userName` 上报（仅展示用途）。
+- `api.ensurePlatformUser()`：未认证且本机有可用凭据时自动登记；并发去重、失败 5 分钟冷却、手动「同步」强制重试；`performSync` 在登记成功后重拉一次列表。
+- 启动路径 `syncCompanyScenarios({ register: false })` 保持只读：自助登记只发生在打开 / 同步标准场景时。
+
+### 行为边界
+
+- 自助登记只写 `sfoa_platform_user` 名册（`source=SELF_REGISTERED`），**`businessUnitApi` 留空**；未分配事业体的账号只能看到 `scope_mode=ALL` 的场景，按事业体限定的场景仍需管理员分配。
+- 身份路由被停用（`DSH_PLATFORM_USER_ROUTE_DISABLED`）、用户档案被停用（`DSH_PLATFORM_USER_DISABLED`）时不会自动建档或复活，按错误文案提示联系管理员。
+- 401（`DSH_SCENARIO_TOKEN_INVALID`）提示重新登录 DSH 或检查本机凭据配置。
+
+### 文案
+
+- 标准场景页签显示「已登记、未分配事业体」的真实原因，而不是笼统的「需要 MCP 平台账号」。
+- 自动登记成功后 toast 提示「按事业体限定的场景仍需管理员分配事业体」。
+
+### 验证
+
+- `node --test`：273 个用例全绿。
+- `node scripts/check.mjs` 通过。
+
+## 1.17.3
+
+修复账号未在 MCP 平台建档 / 未分配事业体时，打开场景工作台报「工作台面板渲染失败：Cannot read properties of undefined (reading 'length')」。
+
+### 修复
+
+- 标准场景页签渲染前统一走 `companyListsOf()`，把 `scenarios` / `businessUnits` / `unavailableScenarioIds` 收敛成数组；顶部计数、列表筛选、范围徽标不再直接读可能缺失的字段。
+- `registry.list` 返回 `ok:false` 时把失败原因落到 `company.error`，并按 401 / 403 / 平台用户未建档 / 404 翻成可操作文案：提示联系管理员补录用户与事业体，而不是显示空列表或整块崩溃。
+- 空状态文案区分「未建档 / 未授权」与「库里确实没有场景」，本地场景不受影响。
+- 新增回归用例：undefined 状态收敛成数组、同步失败文案映射。
+
+### 验证
+
+- `node --test`：265 个用例全绿。
+- `node scripts/check.mjs` 通过。
+
+## 1.17.2
+
+让「进入场景工作台时检查插件新版本」真正生效。
+
+### 修复
+
+- `update.check` / `update.status` / `update.apply` / `update.skip` 四个 Host 接口没有登记进 `/crm-workspace/api` 的方法白名单，面板调用一律返回 `未知接口方法`，又被 `.catch` 静默吞掉——升级提醒因此从来没有弹过。现在四个方法都按白名单转发。
+- 自更新默认 registry 从「留空推断」改为公司内部源 `http://crmmcptest.runner-corp.com.cn:9001/`：用户机器上的 `.npmrc` 未必有 `@runner-corp:registry` 映射，留空会去公共 npm 源找私有包，检查更新永远 404。`DSH_PLUGIN_REGISTRY` / 配置项仍可覆盖。
+- 新增回归用例：白名单必须包含四个 `update.*`，且 `update.check` / `status` / `apply` / `skip` 都转发到对应业务方法。
+
+### 验证
+
+- `node --test`：263 个用例全绿。
+- `node scripts/check.mjs` 通过。
+
+## 1.17.1
+
+修复 1.17.0 进入「标准场景」页签时报 `工作台面板渲染失败：Cannot read properties of undefined (reading 'length')`。
+
+### 修复
+
+- 面板首次打开 900ms 后的后台 `registry.list` 同步，原来用整对象替换标准场景页签状态，只带了 `scenarios` / `fetchedAt`，漏掉 `businessUnits` 与 `unavailableScenarioIds`；同步一回来，页签渲染读 `unavailableScenarioIds.length` 就会崩。
+- 新增 `mergeCompanySnapshot()`：后台同步与手动同步统一按字段合并，结果里没有的字段保留旧值、至少补成空数组，不再产生 `undefined.length`。
+- 新增回归用例：只回 `scenarios` 时两个数组字段仍然存在，并断言两处同步都接到合并函数上。
+
+### 验证
+
+- `node --test`：262 个用例全绿。
+- `node scripts/check.mjs` 通过。
+
 ## 1.17.0
 
 适配 MCP 管理后台 **DSH-02**：标准场景可以按事业体 / 指定用户控制可见范围，平台新增不依赖 Salesforce 账号的用户名册。插件侧只做适配，不改 MCP 调用链与 Token 传递方式。
