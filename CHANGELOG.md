@@ -1,5 +1,21 @@
 # 变更记录
 
+## 1.18.1
+
+修复面板里点「立即升级」后提示「安装失败，已回滚到升级前的版本」。
+
+### 修复
+
+- 自更新原来调用宿主 `pluginManager.installBundle` 去装一个已经存在的包；带 HMR 的 DSH 会直接判 `already-installed` 并拒绝，`plugin-operations/operations.jsonl` 里就是 `errorCode:"already-installed"`、`changed:false`。
+- 升级改为优先调用 `pluginManager.updateBundle(name, version)`，并把它的 `{from,to,step,result}` 收敛成上层认识的 `ChangeResult`；只有首次安装或较老宿主没有 `updateBundle` 时才退回 `installBundle`。
+- 新增 `splitPackageSpec()`：按 `lastIndexOf('@')` 拆 `@scope/name@version`，不会把 scope 的 `@` 当版本分隔符。
+- 新增回归用例覆盖包规格解析。
+
+### 验证
+
+- `node --test`：274 个用例全绿。
+- `node scripts/check.mjs` 通过。
+
 ## 1.18.0
 
 标准场景支持「自助登记」：账号未在 MCP 平台建档时，插件进入标准场景会自动登记平台用户，不再只给一句「请联系管理员补录」。

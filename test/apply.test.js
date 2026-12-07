@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import test from 'node:test';
 
-import { apply, cloneWithText, normalizeConfig } from '../lib/index.js';
+import { apply, cloneWithText, normalizeConfig, splitPackageSpec } from '../lib/index.js';
 import { DEFAULT_MCP_API_BASE_URL, DEFAULT_PLATFORM_USER_HEADER } from '../lib/core/constants.js';
 
 const scenarioDraft = {
@@ -369,4 +369,18 @@ test('模型请求阶段优先使用带作用域的 Skill 视图', async () => {
   assert.equal(out.messages.length, 2);
   assert.match(out.messages[1].content, /### crm-core\nSCOPED-BODY/);
   assert.doesNotMatch(out.messages[1].content, /未预载正文/);
+});
+
+test('自更新 spec 解析：scope 里的 @ 不能被当成版本分隔符', () => {
+  assert.deepEqual(splitPackageSpec('@runner-corp/dsh-scenario-workspace@1.18.0'), {
+    name: '@runner-corp/dsh-scenario-workspace',
+    version: '1.18.0',
+  });
+  assert.deepEqual(splitPackageSpec('react@18.2.0'), { name: 'react', version: '18.2.0' });
+  // 没有版本段：交给 installBundle 的首次安装路径。
+  assert.deepEqual(splitPackageSpec('@runner-corp/dsh-scenario-workspace'), {
+    name: '@runner-corp/dsh-scenario-workspace',
+    version: '',
+  });
+  assert.deepEqual(splitPackageSpec('  '), { name: '', version: '' });
 });
